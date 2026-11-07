@@ -69,7 +69,7 @@ If you are currently scanning `<store root>/*/tmp/session-slug` and matching on 
 
 ### 3. Check your implementation against `docs/slug-vectors.json`
 
-If you do compute the slug yourself, **[`docs/slug-vectors.json`](docs/slug-vectors.json) is the contract.** It is a machine-readable list of input paths and the slug this plugin produces for each, covering every shape the test suite parametrizes: the six Windows drive spellings from [#263](https://github.com/Digital-Process-Tools/claude-remember/issues/263), UNC paths, the `\\?\` long-path forms from #294, the 200-character truncation and its base36 hash, non-ASCII paths on both sides of the UTF-16 surrogate boundary, and ill-formed UTF-8.
+If you do compute the slug yourself, **[`docs/slug-vectors.json`](slug-vectors.json) is the contract.** It is a machine-readable list of input paths and the slug this plugin produces for each, covering every shape the test suite parametrizes: the six Windows drive spellings from [#263](https://github.com/Digital-Process-Tools/claude-remember/issues/263), UNC paths, the `\\?\` long-path forms from #294, the 200-character truncation and its base36 hash, non-ASCII paths on both sides of the UTF-16 surrogate boundary, and ill-formed UTF-8.
 
 It is not a prose spec, and that is the point. **The file is generated from the implementation, and the suite regenerates it on every CI run and fails if the checked-in bytes differ** (`tests/test_slug_vectors_294.py`). It cannot drift from `scripts/lib-slug.sh` without our own build going red, so a port that diffs against it is diffing against something we are already holding still — and a divergence you find is a bug report we can act on rather than an argument about which document is current.
 
