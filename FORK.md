@@ -27,5 +27,5 @@ After a commit, bump `version` in both `.claude-plugin/plugin.json` and `.codex-
 ## Merging upstream
 
 1. `git fetch upstream --tags && git merge <tag>` on `kevin`; resolve around the `KEVIN FORK` blocks.
-2. Run the suite on the upstream tag and on `kevin`. Tests failing only on `kevin` must match `fork-expected-failures.txt` (tests that assert a `--force` recovery). Update the list when upstream adds or renames such tests.
+2. Run the suite on the upstream tag and on `kevin`. Tests failing only on `kevin` must match `fork-expected-failures.txt` (tests that assert a `--force` recovery, an unsuffixed release version, or a tree without the fork's own files). Update the list when upstream adds or renames such tests.
 3. Set the version to `<tag>-kays0x.1` and reinstall.
