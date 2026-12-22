@@ -22,18 +22,28 @@
 #      Bash tool (#207, see doctor.sh). Claude Code runs the Bash tool with
 #      the project directory as its INITIAL cwd, but that cwd is the same
 #      shell state across every command in one Bash-tool call -- a `cd`
-#      earlier in the call persists, so a bare `$PWD` fallback can be a
+#      earlier in the call persists, so a bare `$(pwd)` fallback can be a
 #      subdirectory of the project by the time this script runs, not the
 #      project root itself (#743). This prefers `git rev-parse
 #      --show-toplevel` when the cwd is inside a git repo -- the common
 #      case, and immune to an earlier `cd` -- falling back to the plain
-#      $PWD default only outside a git repo, same as before. #776: that
+#      $(pwd) default only outside a git repo, same as before. #776: that
 #      preference is wrong for a project deliberately started from a repo
-#      SUBDIRECTORY (a supported shape), so when $PWD and the toplevel
+#      SUBDIRECTORY (a supported shape), so when $(pwd) and the toplevel
 #      disagree AND this session's own id is known, this checks which
 #      candidate's own store already carries THIS session's session-keyed
 #      handoff hint (#738) and prefers that one -- falling back to the
 #      toplevel, unchanged, when neither or both do.
+#      #1058: that two-candidate check missed a THIRD shape -- a Bash `cd`
+#      that moved $(pwd) past the subdirectory project's own start dir, not
+#      just sideways out of it. The session-keyed hint then lives in neither
+#      candidate; it lives in an ancestor strictly between them. So this
+#      walks every directory from $(pwd) up to (and including) the git
+#      toplevel, taking the FRESHEST one (by mtime, review finding on
+#      #1058/PR #1081 -- NOT simply the first/closest to $(pwd); see the
+#      comment right above the walk itself for why) whose own store carries
+#      this session's hint, and still falls back to the toplevel, unchanged,
+#      when no ancestor in the walk has one at all.
 #   2. If the SessionStart hook this session left a resolved path at
 #      $REMEMBER_DIR/tmp/handoff-path (written every session start, #720),
 #      and that path's shape passes the check below, use it -- this is what
@@ -57,9 +67,9 @@
 #   would end the heredoc early and let the remainder be parsed as shell in
 #   this same call.
 #
-#     bash "${CLAUDE_PLUGIN_ROOT}/scripts/write-handoff.sh" <<'HANDOFF_<random>'
-#     <handoff note>
-#     HANDOFF_<random>
+#     fence='HANDOFF_<random>'
+#     printf '%s\n' "$fence" "<handoff note>" "$fence" | \
+#       bash "${CLAUDE_PLUGIN_ROOT}/scripts/write-handoff.sh"
 #
 #   Always prints exactly one of:
 #     Wrote handoff to: <path>
@@ -77,78 +87,90 @@ set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# #1083: the shared resolver lib write-handoff.sh and doctor.sh both source
+# -- see its own header for the full mechanism (session-keyed pointer
+# written at SessionStart, read here first; ancestor walk kept only as a
+# fallback for a session that predates it).
+source "$SCRIPT_DIR/lib-session-store.sh"
+
 # Session id, sanitized at the point of entry -- moved ahead of the
 # CLAUDE_PROJECT_DIR resolution below (#776) because that resolution now
 # needs it too. Unchanged from its pre-#776 position otherwise: see the
 # #738/#720 comment further down, next to where this is actually USED for
 # the session-keyed hint file.
 _WH_SESSION_ID="${CLAUDE_CODE_SESSION_ID:-}"
-case "$_WH_SESSION_ID" in
-    ''|.|..|*[!A-Za-z0-9._-]*) _WH_SESSION_ID="" ;;
-esac
+if [ -z "${_WH_SESSION_ID#.}" ] || [ -z "${_WH_SESSION_ID#..}" ] \
+    || [[ "$_WH_SESSION_ID" == *[!A-Za-z0-9._-]* ]]; then
+    _WH_SESSION_ID=""
+fi
 
 # _wh_trial_remember_dir <candidate-project-dir>
-# Prints the REMEMBER_DIR that candidate would resolve to, by running the
-# SAME resolve-paths.sh + lib-memory-dir.sh chain the real resolution below
-# uses, in a subshell -- so it can be tried twice (#776) with neither trial
-# able to leak an export, a cd, or a set -e/-u state change into this
-# script's own environment. Prints nothing and exits nonzero if the chain
-# itself fails for that candidate.
+# Thin wrapper over the shared lib's own trial function (#1083) -- kept
+# under this name so nothing else referencing it by name needs to change.
 _wh_trial_remember_dir() {
-    (
-        CLAUDE_PROJECT_DIR="$1"
-        export CLAUDE_PROJECT_DIR
-        REMEMBER_PATHS_SOFT_FAIL=1 source "$SCRIPT_DIR/resolve-paths.sh" >/dev/null 2>&1 || exit 1
-        source "$SCRIPT_DIR/lib-memory-dir.sh" >/dev/null 2>&1 || exit 1
-        [ -n "${REMEMBER_DIR:-}" ] || exit 1
-        printf '%s\n' "$REMEMBER_DIR"
-    )
+    _remember_session_store_trial_dir "$1"
 }
 
+# #1083: read the session-keyed pointer SessionStart published OUTSIDE
+# every project store, BEFORE any guessing from cwd at all. When this
+# hits, _WH_POINTER_DIR holds the final REMEMBER_DIR already -- the
+# ancestor walk below never needs to run, and never needs to disambiguate
+# anything, for any session that reaches this point after the pointer was
+# written. See lib-session-store.sh's own header for why an ancestor walk,
+# however tuned, cannot see a hint that lives outside the $(pwd)-to-git-
+# toplevel chain at all.
+_WH_POINTER_DIR=""
+if [ -n "$_WH_SESSION_ID" ]; then
+    _WH_POINTER_VAL=$(_remember_session_store_read "$_WH_SESSION_ID") && _WH_POINTER_DIR="$_WH_POINTER_VAL"
+    unset _WH_POINTER_VAL
+fi
+
+_WH_AMBIGUOUS=0
 if [ -z "${CLAUDE_PROJECT_DIR:-}" ]; then
-    # #743: prefer the git top level over a possibly-stale $PWD -- immune to
-    # a `cd` that happened earlier in the same Bash-tool call. Falls back to
-    # $PWD, unchanged, when the cwd is not inside a git repo at all.
+    # #743: prefer the git top level over a possibly-stale $(pwd) -- immune
+    # to a `cd` that happened earlier in the same Bash-tool call. Falls back
+    # to $(pwd), unchanged, when the cwd is not inside a git repo at all.
     _WH_GIT_ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || _WH_GIT_ROOT=""
 
-    # #776: #743's blanket preference above breaks a project deliberately
-    # started from a repository SUBDIRECTORY -- a supported shape per
-    # tests/test_injection_guard_754_755_756.py's own TestSubdirectoryHandoff
-    # -- by routing every write to the enclosing repository's root store
-    # instead of the subdirectory's own. $PWD and the git toplevel can only
-    # disagree here if $PWD is genuinely a subdirectory of a git repository,
-    # so this is exactly the case that needs disambiguating; a plain
-    # non-git project, or one already sitting at its repo's own root, takes
-    # the unchanged path below (git toplevel or $PWD, whichever is set).
-    #
-    # THIS session's SessionStart already published a hint file keyed by
-    # THIS session's own id (#738) into whichever REMEMBER_DIR it actually
-    # resolved -- nothing else can have written that file, and nothing else
-    # is asked to disambiguate. Whichever candidate's derived store carries
-    # it is the one SessionStart itself used for this very session; if
-    # neither or both do (no session id reached this script, a session that
-    # predates #738/#776, or -- unreachable in the ordinary case -- both
-    # somehow agree) this falls through to the pre-#776 default of
-    # preferring the git toplevel, unchanged.
-    if [ -n "$_WH_GIT_ROOT" ] && [ "$_WH_GIT_ROOT" != "$PWD" ] && [ -n "$_WH_SESSION_ID" ]; then
-        _WH_RD_PWD=$(_wh_trial_remember_dir "$PWD") || _WH_RD_PWD=""
-        _WH_RD_GITROOT=$(_wh_trial_remember_dir "$_WH_GIT_ROOT") || _WH_RD_GITROOT=""
-        _WH_PWD_HAS_HINT=0
-        _WH_GITROOT_HAS_HINT=0
-        [ -n "$_WH_RD_PWD" ] && [ -f "$_WH_RD_PWD/tmp/handoff-path.$_WH_SESSION_ID" ] && _WH_PWD_HAS_HINT=1
-        [ -n "$_WH_RD_GITROOT" ] && [ -f "$_WH_RD_GITROOT/tmp/handoff-path.$_WH_SESSION_ID" ] && _WH_GITROOT_HAS_HINT=1
-        if [ "$_WH_PWD_HAS_HINT" = 1 ] && [ "$_WH_GITROOT_HAS_HINT" = 0 ]; then
-            _WH_GIT_ROOT=""
-        fi
-        unset _WH_RD_PWD _WH_RD_GITROOT _WH_PWD_HAS_HINT _WH_GITROOT_HAS_HINT
+    # #776/#1058/#1083: #743's blanket preference above breaks a project
+    # deliberately started from a repository SUBDIRECTORY -- a supported
+    # shape per tests/test_injection_guard_754_755_756.py's own
+    # TestSubdirectoryHandoff. This whole block only runs AT ALL when
+    # _WH_POINTER_DIR above came up empty -- a session that predates the
+    # #1083 pointer, or lost it some other way -- so it is a fallback, not
+    # the primary mechanism: see lib-session-store.sh's own header for why.
+    # #1083 review: the walk's own tie-break used to pick the FRESHEST hint
+    # (by mtime) among every ancestor that had one; that is gone now -- a
+    # same-second write defeated it outright, and #1083's own ruling is to
+    # REFUSE on an ambiguous result rather than keep guessing. See
+    # _remember_session_store_ancestor_candidate's own header for the walk
+    # itself.
+    if [ -z "$_WH_POINTER_DIR" ] && [ -n "$_WH_GIT_ROOT" ] && [ "$_WH_GIT_ROOT" != "$(pwd)" ] && [ -n "$_WH_SESSION_ID" ]; then
+        # Called directly, not via $(...): the ambiguous flag is a second
+        # return value the function sets as a global, which a command
+        # substitution's own subshell would swallow (see the function's own
+        # header).
+        _remember_session_store_ancestor_candidate "$_WH_GIT_ROOT" "$_WH_SESSION_ID"
+        _WH_GIT_ROOT="$_REMEMBER_SESSION_STORE_RESULT"
+        _WH_AMBIGUOUS="$_REMEMBER_SESSION_STORE_AMBIGUOUS"
     fi
 
     if [ -n "$_WH_GIT_ROOT" ]; then
         CLAUDE_PROJECT_DIR="$_WH_GIT_ROOT"
     else
-        CLAUDE_PROJECT_DIR="$PWD"
+        CLAUDE_PROJECT_DIR="$(pwd)"
     fi
     export CLAUDE_PROJECT_DIR
+fi
+
+# #1083: no pointer, and the fallback walk just above found more than one
+# ancestor claiming this session -- refuse rather than guess. A session
+# with a pointer (the ordinary case for anything started after this fix)
+# never reaches here: _WH_POINTER_DIR was already non-empty, and the
+# fallback block above never ran at all.
+if [ -z "$_WH_POINTER_DIR" ] && [ "$_WH_AMBIGUOUS" = 1 ]; then
+    echo "REFUSED: more than one candidate store matched this session, and no session-start pointer exists to disambiguate -- restart this session (or let its next SessionStart run) rather than risk writing the handoff note to the wrong one." >&2
+    exit 1
 fi
 
 _WH_RESOLVE_ERR_FILE=$(mktemp "${TMPDIR:-/tmp}/remember-write-handoff-resolve-XXXXXX" 2>/dev/null) || _WH_RESOLVE_ERR_FILE=""
@@ -169,6 +191,20 @@ if [ "$_WH_RESOLVE_STATUS" -ne 0 ]; then
 fi
 
 source "$SCRIPT_DIR/lib-memory-dir.sh"
+
+# #1083: the pointer -- read above, before any cwd-based guessing -- names
+# the actual REMEMBER_DIR directly, overriding whatever CLAUDE_PROJECT_DIR
+# this script guessed (or was given) just to get resolve-paths.sh/
+# lib-memory-dir.sh to run at all. Its shape was already validated in
+# _remember_session_store_read, with the exact predicate
+# lib-memory-dir.sh's own REMEMBER_DIR_UNSAFE check applies -- re-asserted
+# here (not re-derived) so the rest of this script, including the #920
+# REMEMBER_DIR_UNSAFE gate further down, sees a consistent, already-safe
+# value rather than whatever the pre-override guess computed.
+if [ -n "$_WH_POINTER_DIR" ]; then
+    REMEMBER_DIR="$_WH_POINTER_DIR"
+    REMEMBER_DIR_UNSAFE=0
+fi
 
 if [ -z "${REMEMBER_DIR:-}" ]; then
     echo "REFUSED: REMEMBER_DIR did not resolve" >&2
@@ -195,18 +231,20 @@ _wh_shape_ok() {
     _parent="${_cand%/*}"
     _base="${_cand##*/}"
     [ "$_parent" = "$REMEMBER_DIR" ] || return 1
-    case "$_base" in
-        remember.md) return 0 ;;
-        remember.*.md)
-            _token="${_base#remember.}"
-            _token="${_token%.md}"
-            case "$_token" in
-                ''|*[!A-Za-z0-9._-]*) return 1 ;;
-                *) return 0 ;;
-            esac
-            ;;
-        *) return 1 ;;
-    esac
+    if [ "$_base" = remember.md ]; then
+        return 0
+    fi
+    # remember.<variant>.md: the prefix and the suffix both present, the
+    # variant non-empty and made of safe bytes only.
+    local _rest="${_base#remember.}"
+    if [ "$_rest" = "$_base" ] || [ "${_rest%.md}" = "$_rest" ]; then
+        return 1
+    fi
+    _variant="${_rest%.md}"
+    if [ -z "$_variant" ] || [[ "$_variant" == *[!A-Za-z0-9._-]* ]]; then
+        return 1
+    fi
+    return 0
 }
 
 _WH_TARGET=""
@@ -282,17 +320,23 @@ _WH_ROOT_SCRATCH="$REMEMBER_DIR"
 while [ "${_WH_ROOT_SCRATCH%/}" != "$_WH_ROOT_SCRATCH" ] && [ "$_WH_ROOT_SCRATCH" != "/" ]; do
     _WH_ROOT_SCRATCH="${_WH_ROOT_SCRATCH%/}"
 done
-case "$_WH_ROOT_SCRATCH" in
-    (/) _WH_REMEMBER_ROOT="/" ;;
-    (*/*)
-        _WH_REMEMBER_ROOT="${_WH_ROOT_SCRATCH%/*}"
-        [ -n "$_WH_REMEMBER_ROOT" ] || _WH_REMEMBER_ROOT="/"
-        ;;
-    (*) _WH_REMEMBER_ROOT="." ;;
-esac
+# `[ ]` tests, not a case with a `*/*` arm (#898 round 10).
+if [ "$_WH_ROOT_SCRATCH" = "/" ]; then
+    _WH_REMEMBER_ROOT="/"
+elif [ "${_WH_ROOT_SCRATCH#*/}" != "$_WH_ROOT_SCRATCH" ]; then
+    _WH_REMEMBER_ROOT="${_WH_ROOT_SCRATCH%/*}"
+    [ -n "$_WH_REMEMBER_ROOT" ] || _WH_REMEMBER_ROOT="/"
+else
+    # Same dirname-no-slash answer (one dot) lib-memory-context.sh's own
+    # REMEMBER_ROOT uses, written the same way: octal 056 through
+    # `printf -v`, not a quoted lone dot (#898 round 8). Same byte.
+    printf -v _WH_REMEMBER_ROOT '\056'
+fi
 unset _WH_ROOT_SCRATCH
 
-if [ "$_WH_REMEMBER_ROOT" = "${MEMORY_PROJECT_DIR:-$PROJECT_DIR}" ]; then
+_WH_MEM_PROJ="${MEMORY_PROJECT_DIR:-}"
+[ -n "$_WH_MEM_PROJ" ] || _WH_MEM_PROJ="$PROJECT_DIR"
+if [ "$_WH_REMEMBER_ROOT" = "$_WH_MEM_PROJ" ]; then
     _WH_TRACKED_STATE=""
     _remember_file_tracked_state_into _WH_TRACKED_STATE "$_WH_TARGET"
     # #799: refuse every state _REMEMBER_REFUSED_TRACKED_STATES (shared with
@@ -305,25 +349,22 @@ if [ "$_WH_REMEMBER_ROOT" = "${MEMORY_PROJECT_DIR:-$PROJECT_DIR}" ]; then
     # a symlinked .remember directory the read side already refused to
     # inject from.
     if _remember_tracked_state_is_refused "$_WH_TRACKED_STATE"; then
-        case "$_WH_TRACKED_STATE" in
-            tracked)
-                echo "REFUSED: $_WH_TARGET is tracked by this repository's own git index -- this plugin never commits a memory file itself, so writing your note over it would report success and then have the next SessionStart refuse to show it back to you, blaming a commit you never made. If this file is genuinely yours: git rm --cached it, then retry." >&2
-                ;;
-            unavailable)
-                echo "REFUSED: $_WH_TARGET could not be checked against this repository's git index (git is missing, or the check itself failed) -- refusing to write unverified." >&2
-                ;;
-            symlinked-ancestor)
-                echo "REFUSED: $_WH_TARGET sits under a directory that is itself a symlink -- this plugin never creates a symlink inside a memory store, so writing through one would land your note somewhere outside the store you think you are writing to. If you did not create this symlink, treat it as planted and inspect what it points at before deleting it." >&2
-                ;;
-            *)
-                echo "REFUSED: $_WH_TARGET could not be verified (tracked state: $_WH_TRACKED_STATE) -- refusing to write unverified." >&2
-                ;;
-        esac
+        if [ "$_WH_TRACKED_STATE" = tracked ]; then
+            echo "REFUSED: $_WH_TARGET is tracked by this repository's own git index -- this plugin never commits a memory file itself, so writing your note over it would report success and then have the next SessionStart refuse to show it back to you, blaming a commit you never made. If this file is genuinely yours: git rm --cached it, then retry." >&2
+        elif [ "$_WH_TRACKED_STATE" = unavailable ]; then
+            echo "REFUSED: $_WH_TARGET could not be checked against this repository's git index (git is missing, or the check itself failed) -- refusing to write unverified." >&2
+        elif [ "$_WH_TRACKED_STATE" = symlinked-ancestor ]; then
+            echo "REFUSED: $_WH_TARGET sits under a directory that is itself a symlink -- this plugin never creates a symlink inside a memory store, so writing through one would land your note somewhere outside the store you think you are writing to. If you did not create this symlink, treat it as planted and inspect what it points at before deleting it." >&2
+        else
+            echo "REFUSED: $_WH_TARGET could not be verified (tracked state: $_WH_TRACKED_STATE) -- refusing to write unverified." >&2
+        fi
         exit 1
     fi
 fi
 
-[ -d "$REMEMBER_DIR" ] || mkdir -p "$REMEMBER_DIR" 2>/dev/null
+# #920 gap 1: REMEMBER_DIR_UNSAFE is exported by lib-memory-dir.sh, sourced
+# directly above.
+[ "${REMEMBER_DIR_UNSAFE:-0}" = 1 ] || [ -d "$REMEMBER_DIR" ] || mkdir -p "$REMEMBER_DIR" 2>/dev/null
 
 # mktemp, not a $$-suffixed literal path -- the exact hazard
 # lib-memory-dir.sh's own merged-config write already documents at length

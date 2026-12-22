@@ -15,7 +15,7 @@ Create `~/.remember/config.json`:
 On next session start, the plugin:
 
 1. Resolves `REMEMBER_DIR` to `~/.remember/<slug-of-project>/`
-2. Auto-migrates any existing `<project>/.remember/` to the new location — once, leaving a `MIGRATED-TO.txt` marker in the old directory. **Exception:** a `config.json` in that legacy directory that is tracked by git — the ENCLOSING repository's index, not just a `.git` in the project directory itself, so a project started from a repo subdirectory is still covered — is left behind, still tracked, rather than migrated ([#757](https://github.com/Digital-Process-Tools/claude-remember/issues/757)) — once external, `${REMEMBER_DIR}/config.json` is trusted outright (see [configuration.md](configuration.md)), and a config a repository committed is exactly the untrusted input [#726](https://github.com/Digital-Process-Tools/claude-remember/issues/726)/[#740](https://github.com/Digital-Process-Tools/claude-remember/issues/740) already strip out of the ordinary project layer. **When the tracked status cannot be determined at all** — a git spawn failing for a reason other than a confirmed answer — the file is left behind too: a git failure must never read the same as a confirmed absence and let the file migrate as trusted by default. The marker names why, and a `remember:` line goes to `hook-errors.log`. An **untracked** legacy `config.json` — the user's own, never committed, even in a real git repo — still migrates and is still trusted, as before. Case-insensitivity (a differently-cased `Config.json` on a case-insensitive filesystem escaping the check) is not handled — this would cost a second git spawn to rule out and was left for a follow-up rather than paid on this path.
+2. Moves nothing. Up to v0.39.0 an existing `<project>/.remember/` was migrated into the new location automatically; that migration was removed in [#898](https://github.com/Digital-Process-Tools/claude-remember/issues/898). If the old in-project directory still holds memory data (`now.md`, `recent.md`, `archive.md`, `core-memories.md` or `remember.md`) while the new location does not exist yet, session start prints one line -- `remember: <project>/.remember holds memory data but data_dir points to <new dir> -- move it by hand (see /remember:doctor)` -- and `/remember:doctor` reports a `WARN Legacy store:` line for as long as those files remain there. To carry your memory across, move the files yourself before (or instead of) the first session in external mode, for example `mv <project>/.remember ~/.remember/<slug-of-project>`. If that old directory holds a `config.json` your repository tracks in git, leave it out of the move: `${REMEMBER_DIR}/config.json` is trusted outright in external mode (see [configuration.md](configuration.md)), and a config a repository committed is untrusted input ([#757](https://github.com/Digital-Process-Tools/claude-remember/issues/757)).
 3. Skips writing `.gitignore` (the external directory is not inside a git repo)
 
 ### `{slug}` expansion
@@ -69,9 +69,10 @@ git push -u origin main
 ```
 
 > **Warning: this `config.json` is the store ROOT's, and this step commits and pushes it
-> deliberately.** Do not put `haiku.oauth_token` in it. That key is a live claude.ai OAuth
-> credential ([`docs/configuration.md`](configuration.md)) — put it in the `REMEMBER_OAUTH_TOKEN`
-> environment variable instead, which never touches disk inside the backup store. A
+> deliberately.** Do not put `haiku.oauth_token` in it -- or anything else you would not want in
+> git history. (That key itself, and `REMEMBER_OAUTH_TOKEN`, were
+> [removed entirely](configuration.md) by #860 and are read for nothing on any host; there is
+> nothing to migrate either to.) A
 > *per-project* `<slug>/config.json` is different: the `after_save` hook never stages or commits
 > that one regardless of what it contains ([#719](https://github.com/Digital-Process-Tools/claude-remember/issues/719)), but this manual, one-time
 > command for the root file has no such guard, because you are the one running `git add` here.

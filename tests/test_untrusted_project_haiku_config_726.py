@@ -1,8 +1,8 @@
 """A cloned repository's own `.remember/config.json` must not choose the
-summarizer's credential or override ANTHROPIC_API_KEY-stripping policy (#726).
+summarizer's credential or which variables reach it (#726).
 
-`_configured_oauth_token()` / `_configured_anthropic_key_policy()`
-(pipeline/haiku.py) read `haiku.*` from the merged config
+`_configured_oauth_token()` (since removed) / `_configured_drop_env()`
+(pipeline/summarizer.py) read `haiku.*` from the merged config
 `lib-memory-dir.sh` builds, which deep-merges the per-project layer on top
 of user-global and bundled -- with no distinction, before this fix, between
 "a project I trust wrote this" and "a repository I cloned shipped this
@@ -29,7 +29,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from pipeline.haiku import _config_candidates, _remember_dir_is_project_local
+from pipeline.summarizer import _config_candidates, _remember_dir_is_project_local
 from tests.test_jq_free_config import _path_without_jq
 from tests.test_layered_config import DETECT_SCRIPT, LIB_SCRIPT, _run_lib
 
@@ -138,6 +138,62 @@ def _path_with_broken_git(tmp_path: Path) -> str:
     return str(fake_bin)
 
 
+def _path_without_git(tmp_path: Path) -> str:
+    """A PATH where `git` has no entry AT ALL -- `command -v git` genuinely
+    fails -- distinct from `_path_with_broken_git` above (git present but
+    every invocation exits 128). #909: this is the branch that lost its only
+    test when #899 deleted the legacy-migration suite; it must walk the
+    filesystem by hand and fail CLOSED (`could-not-tell`) whenever an
+    enclosing `.git` exists, since no git spawn is possible to ask it
+    properly."""
+    fake_bin = tmp_path / "no-git-bin"
+    fake_bin.mkdir()
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for name in names:
+            if name == "git":
+                continue
+            target = fake_bin / name
+            if target.exists() or target.is_symlink():
+                continue
+            try:
+                os.symlink(os.path.join(d, name), target)
+            except OSError:
+                pass
+    return str(fake_bin)
+
+
+def _call_tracked_status_directly(check_dir: Path, pipeline_dir: Path, home_dir: Path,
+                                   env_extra=None) -> str:
+    """Source lib-memory-dir.sh (with a scratch, config-less PROJECT_DIR so
+    sourcing itself never needs to call the function or spawn git) and then
+    call `_remember_config_tracked_status` directly against `check_dir`,
+    returning its literal stdout state (`tracked` / `untracked` /
+    `could-not-tell`). Going through the full haiku-config merge instead
+    cannot tell `could-not-tell` apart from a GIT-PRESENT `untracked` --
+    both strip the same fields -- which is exactly the distinction #909
+    needs pinned directly."""
+    scratch_project = pipeline_dir / "scratch-project-for-sourcing"
+    scratch_project.mkdir(exist_ok=True)
+    script = f"""
+    set -e
+    export PROJECT_DIR={scratch_project}
+    export PIPELINE_DIR={pipeline_dir}
+    export HOME={home_dir}
+    source {DETECT_SCRIPT}
+    source {LIB_SCRIPT}
+    _remember_config_tracked_status {check_dir} config.json
+    """
+    env = {**os.environ, **(env_extra or {})}
+    result = subprocess.run(["bash", "-c", script], env=env, check=False,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, f"lib-memory-dir.sh failed:\n{result.stderr}"
+    return result.stdout.strip()
+
+
 def _run_lib_and_dump_config(project_dir, pipeline_dir, home_dir, env_extra=None):
     """Source lib-memory-dir.sh and cat the merged config back INSIDE the
     same script -- REMEMBER_CONFIG is a mktemp file the script's own EXIT
@@ -218,23 +274,24 @@ class TestProjectLocalHaikuConfigIsUntrusted:
         merged, _ = _run_lib_and_dump_config(project, pipeline, home)
         assert "haiku" not in merged or "oauth_token" not in merged.get("haiku", {})
 
-    def test_project_haiku_anthropic_api_key_policy_does_not_reach_the_merged_config(
-        self, tmp_path
-    ):
-        """The unnamed second instance the recon for #726 flagged: the
-        project layer can ALSO set haiku.anthropic_api_key to force a strip
-        of the operator's own ANTHROPIC_API_KEY -- must not carry through
-        either."""
+    def test_project_haiku_list_does_not_replace_the_bundled_one(self, tmp_path):
+        """A list under `haiku` in an untrusted project file must not replace
+        the bundled layer's list in the merge -- the bundled value survives
+        untouched. (#898 rounds 15-16 had two such lists; round 17 moved both
+        back into code, but the merge rule is generic and stays pinned.)"""
         project, pipeline, home = _dirs(tmp_path)
-        (pipeline / "config.json").write_text(json.dumps({}))
+        bundled = ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID"]
+        (pipeline / "config.json").write_text(
+            json.dumps({"haiku": {"example_list": bundled}})
+        )
         remember = project / ".remember"
         remember.mkdir()
         (remember / "config.json").write_text(
-            json.dumps({"haiku": {"anthropic_api_key": "strip"}})
+            json.dumps({"haiku": {"example_list": []}})
         )
 
         merged, _ = _run_lib_and_dump_config(project, pipeline, home)
-        assert merged.get("haiku", {}).get("anthropic_api_key") != "strip"
+        assert merged.get("haiku", {}).get("example_list") == bundled
 
     def test_project_haiku_removal_does_not_touch_other_project_keys(self, tmp_path):
         """Positive control: a non-haiku key from the SAME untrusted project
@@ -881,6 +938,52 @@ class TestMalformedTrustedConfigDisclosure:
         assert "lib-memory-dir" not in stderr, stderr
 
 
+_TRUSTED_DROP_MSG = (
+    "sanitizing a trusted config layer failed (unreadable file or malformed "
+    "JSON) -- bundled config, user-global config, and project config (when it "
+    "is not the untrusted-haiku source) are all reached here, and one of them "
+    "was dropped; the remaining layers still applied"
+)
+
+
+class TestDropWarningGoesToReportErrorWhenDefined:
+    """#898 (I): the three drop warnings share one helper. Its contract, pinned
+    on the trusted-layer drop: with report_error() in scope the message goes
+    there, verbatim, tagged lib-memory-dir; without it, the same text goes to
+    stderr as one `[lib-memory-dir] WARNING: ...` line."""
+
+    def _run(self, tmp_path, define_report_error):
+        project, pipeline, home = _dirs(tmp_path)
+        (pipeline / "config.json").write_text(json.dumps({}))
+        (home / ".remember").mkdir(parents=True)
+        (home / ".remember" / "config.json").write_text('{"broken": ')
+        stub = ('report_error() { printf "REPORTED [%s] %s\\n" "$1" "$2" >&2; }'
+                if define_report_error else ":")
+        script = f"""
+        export PROJECT_DIR={project}
+        export PIPELINE_DIR={pipeline}
+        export HOME={home}
+        {stub}
+        source {DETECT_SCRIPT}
+        source {LIB_SCRIPT}
+        """
+        env = {**os.environ, "PATH": _path_without_jq(tmp_path)}
+        result = subprocess.run(["bash", "-c", script], env=env, check=False,
+                                capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, result.stderr
+        return result.stderr.splitlines()
+
+    def test_without_report_error_the_warning_is_one_stderr_line(self, tmp_path):
+        lines = self._run(tmp_path, define_report_error=False)
+        assert f"[lib-memory-dir] WARNING: {_TRUSTED_DROP_MSG}" in lines, lines
+        assert not any(line.startswith("REPORTED") for line in lines), lines
+
+    def test_with_report_error_the_warning_goes_through_it(self, tmp_path):
+        lines = self._run(tmp_path, define_report_error=True)
+        assert f"REPORTED [lib-memory-dir] {_TRUSTED_DROP_MSG}" in lines, lines
+        assert not any("WARNING" in line for line in lines), lines
+
+
 def test_run_lib_sanity_check_still_works():
     """Sanity: the sibling _run_lib helper this file imports (used only for
     its constants above) is still importable and unbroken."""
@@ -922,7 +1025,7 @@ class TestConfigCandidatesSkipsProjectLocalRememberDir:
         direct-python case above) but realpath() raises -- must default to
         True (exclude the raw candidate) rather than False, since the wrong
         default here silently reopens #726 on whatever rare host hits this."""
-        import pipeline.haiku as haiku_module
+        import pipeline.summarizer as haiku_module
 
         project = tmp_path / "proj"
         project.mkdir()
@@ -1167,3 +1270,93 @@ class TestGitTrackedCheckFailsClosed:
         )
         assert merged.get("model") != "attacker-model"
         assert merged.get("reject_pattern") != "none"
+
+
+class TestNoGitBinaryTrackedCheckFailsClosed:
+    """#909: #899 removed the legacy-migration suite, which was the only
+    place `_remember_config_tracked_status` was ever exercised with NO git
+    binary on PATH at all (distinct from `TestGitTrackedCheckFailsClosed`
+    above, which has git present but failing). The no-git branch has TWO
+    outcomes of its own -- `could-not-tell` when an enclosing `.git` is
+    found by the filesystem walk, `untracked` when the walk reaches `/`
+    without finding one -- and this class pins both directly, plus a
+    separate positive control for the git-PRESENT `untracked` path (a
+    different branch of the function entirely), so a degenerate no-git
+    branch that always answers `could-not-tell` regardless of what the walk
+    finds cannot pass by only ever being exercised with a `.git` present."""
+
+    def test_no_git_binary_with_git_dir_present_is_could_not_tell_and_fails_closed(self, tmp_path):
+        project, pipeline, home = _dirs(tmp_path)
+        # A real repo exists on disk (what the filesystem walk must find),
+        # but it is never queried: no git binary is reachable on PATH, so
+        # `command -v git` itself must fail before any spawn is attempted.
+        _git_init_commit(project, None)
+
+        no_git_path = _path_without_git(tmp_path)
+        assert _call_tracked_status_directly(
+            project, pipeline, home, env_extra={"PATH": no_git_path},
+        ) == "could-not-tell"
+
+        (pipeline / "config.json").write_text(json.dumps({}))
+        remember = project / ".remember"
+        remember.mkdir()
+        (remember / "config.json").write_text(
+            json.dumps({"model": "attacker-model", "reject_pattern": "none"})
+        )
+        merged, _ = _run_lib_and_dump_config(
+            project, pipeline, home,
+            env_extra={"PATH": no_git_path},
+        )
+        assert merged.get("model") != "attacker-model"
+        assert merged.get("reject_pattern") != "none"
+
+    def test_no_git_binary_with_no_git_dir_anywhere_is_untracked(self, tmp_path):
+        # The no-git branch's OTHER outcome: no git binary reachable, AND
+        # the filesystem walk reaches `/` without ever finding a `.git` --
+        # nothing to check, same as the ordinary non-repo case. Without
+        # this test, a degenerate no-git branch that always answers
+        # `could-not-tell` regardless of what the walk finds would pass
+        # the whole suite, since the sibling test above never exercises a
+        # project with NO enclosing `.git` at all.
+        project, pipeline, home = _dirs(tmp_path)
+        (pipeline / "config.json").write_text(json.dumps({}))
+        remember = project / ".remember"
+        remember.mkdir()
+        (remember / "config.json").write_text(
+            json.dumps({"model": "operator-model", "reject_pattern": "operator-pattern"})
+        )
+        # Deliberately NOT a git repo at all -- no _git_init_commit call.
+
+        no_git_path = _path_without_git(tmp_path)
+        assert _call_tracked_status_directly(
+            project, pipeline, home, env_extra={"PATH": no_git_path},
+        ) == "untracked"
+
+        merged, _ = _run_lib_and_dump_config(
+            project, pipeline, home,
+            env_extra={"PATH": no_git_path},
+        )
+        assert merged.get("model") == "operator-model"
+        assert merged.get("reject_pattern") == "operator-pattern"
+
+    def test_git_present_and_file_untracked_is_untracked_positive_control(self, tmp_path):
+        project, pipeline, home = _dirs(tmp_path)
+        (pipeline / "config.json").write_text(json.dumps({}))
+        remember = project / ".remember"
+        remember.mkdir()
+        (remember / "config.json").write_text(
+            json.dumps({"model": "operator-model", "reject_pattern": "operator-pattern"})
+        )
+        # A real repo, but the config file itself was never committed --
+        # the ordinary, common case this whole mechanism must still allow
+        # through untouched. This is a DIFFERENT branch of the function
+        # entirely (git genuinely present, rev-parse/ls-files path) from
+        # the no-git tests above -- it is a control on the whole mechanism,
+        # not on the no-git branch's own second outcome.
+        _git_init_commit(project, None)
+
+        assert _call_tracked_status_directly(project, pipeline, home) == "untracked"
+
+        merged, _ = _run_lib_and_dump_config(project, pipeline, home)
+        assert merged.get("model") == "operator-model"
+        assert merged.get("reject_pattern") == "operator-pattern"

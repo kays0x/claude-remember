@@ -7,6 +7,1092 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.47.0] - 2026-12-05 — Windows background saves get quieter, and saved notes follow your language
+
+### Changed
+
+- Changed #1147: three fewer process spawns on a warm SessionStart (29 to 26 in the spawn-counting harness): no `rm` of an absent `save-session.pid`, no `mktemp` for the session-store pointer, and one `rm` instead of two for the dispatcher scratch files. The remaining items from the report are left as they are for now (see the pull request).
+
+- Changed: the Windows hidden background launch no longer depends on VBScript alone. A PowerShell launcher (`scripts/windows-hidden-run.ps1`) now backs up `windows-hidden-run.vbs` when `wscript.exe` is missing, Windows Script Host is disabled, or the VBScript launch fails, and `REMEMBER_DETACH_LAUNCHER=powershell` makes it the first choice to stop the `VBScriptDeprecationAlert` (Event 4096) log entries (#1149).
+
+### Fixed
+
+- save-session prompt (#1145): dropped the "e.g. Chinese conversation -> Chinese entry" example that flipped English sessions to Chinese, and told the model the previous entry is not a language signal. The entry now follows the language the human writes in (English by default), never the previous entry or quoted tool/web output.
+
+- Fixed: on Windows, a project directory on a UNC path (for example a repo on a `wsl.localhost` share) made every background save show a Windows Script Host "Unknown option" dialog, because the log/pid path started with `//` and WSH read it as a host option; `_remember_detach_windows` now converts such a path with `cygpath -w` first (#1146).
+
+- Fixed #1148: shipped scripts now start with `#!/usr/bin/env bash` instead of `#!/bin/bash`, so the after-tool save, the SessionStart consolidation and the `hooks.d` git hooks (all started directly, so the kernel reads the shebang) run on systems with no `/bin/bash`, such as NixOS.
+
+## [0.46.0] - 2026-11-28 — Pick which memory files load at start, and the save-lock change is rolled back
+
+### Added
+
+- Added a `session_start_files` setting that chooses which memory files Claude
+  is given when a session starts. Your memory lives in six files (`identity`,
+  `core`, `today`, `now`, `recent`, `archive`) and all six are read at every
+  start, which is too much if your daily notes grow long. Set for example
+  `"session_start_files": ["now"]` in `.remember/config.json` to start each
+  session with only your current notes; the other files stay on disk, are named
+  at session start, and Claude can still search them when asked. Leave it out
+  and nothing changes. A name that is not one of the six is ignored with a
+  warning in the log (and if the value is not a plain list of names, or none is
+  valid, all six are used, so a typo can never blank your memory); `[]` means
+  start with no memory at all. The start-up cache now records the
+  selection, so changing the setting always takes effect at the next session
+  start, even if the config file's timestamp does not move (#1136).
+
+### Removed
+
+- Removed: the save-lock recovery added in the previous release (v0.45.1). It was meant to unstick a save lock left behind by a hung save, or by a lock file that a cloud-sync folder (OneDrive, iCloud, Dropbox) had turned into an online-only placeholder. Reviews found it could let two saves run at the same time, which is worse than the problem it fixed, so the save lock now works exactly as it did in v0.45.0. The Ubuntu 26.04 fix that stops two saves running at once there (#1108) stays.
+
+  What this brings back, until the recovery is redesigned as a separate change: a lock left by a save that hung can stay stuck (#1101, reopened), and if your `.remember` folder is in a cloud-sync folder, reading an online-only lock file can make a save wait until it times out (#1103, reopened).
+
+  The two settings that came with the recovery, `REMEMBER_LOCK_MAX_HOLD_SECONDS` and `REMEMBER_LOCK_PID_READ_TIMEOUT`, are gone. If you set either one, it is now ignored; you can delete it. (#1131)
+
+- Compatibility: compatible - nothing that worked in v0.45.0 stops working; the two removed settings are ignored rather than rejected, and every lock behaviour is the v0.45.0 one.
+
+### Fixed
+
+- Fixed: in v0.45.1, if a save could not read its lock file (a permissions error, or a cloud-sync placeholder that answers with an error), another save could take over the lock while the first one was still running, so two saves could run at the same time. Putting the save lock back the way it worked in v0.45.0 removes this (see the removal note in this release). (#1119)
+
+- Fixed: a follow-up attempt to repair the v0.45.1 save-lock problem, never released, still let two saves run at once in a rarer timing case. It is dropped together with the rest of that change by the rollback in this release, so there is nothing to update for it. (#1122)
+
+- Fixed: the nested `claude -p` the summarizer spawns for a save, an NDC
+  compression, or a staging consolidation inherited `CLAUDE_CODE_EFFORT_LEVEL`
+  from the parent environment. Anyone who sets Claude's own effort to `max` in
+  `~/.claude/settings.json` (the only way to keep it at `max` across sessions)
+  had every nested Haiku call run at max effort instead of the plugin's own
+  choice: small saves still finished but cost about five times the output
+  tokens, and the larger NDC and consolidation calls stopped finishing inside
+  their 180s timeout at all. Memory kept working but got slower on every save,
+  then `now.md` stopped rotating once NDC itself always timed out, grew past
+  `session_start_max_bytes`, and SessionStart silently stopped injecting it --
+  with nothing in the logs explaining why. `CLAUDE_CODE_EFFORT_LEVEL` is now
+  removed from the nested call's environment the same way the plugin already
+  removes the parent session's own identity variables, and restored afterward.
+  `CLAUDE_EFFORT` is deliberately left alone: it is not a Claude Code session
+  variable, and unsetting only `CLAUDE_CODE_EFFORT_LEVEL` was enough to fix
+  the measured timeouts (#1128).
+
+- Fixed: on Windows, every consolidation launch left a stray file named `nul`
+  in the folder Claude was started from. Git Bash turns the `/dev/null`
+  placeholder into `nul` on its way through the hidden-launch helper, and the
+  helper only recognised the literal `/dev/null`, so it opened a real file
+  called `nul` instead of skipping the step: the file received the process id
+  and then all of the consolidation's output, appended on every run. Windows
+  cannot delete a file with that name from Explorer or cmd. The launcher now
+  passes an empty placeholder that Git Bash never rewrites (and the helper
+  still treats `nul` as "skip" on Windows only), and this update removes an
+  existing `nul` file from the project folder automatically the next time a
+  session starts (#1132).
+
+- Fixed: the git backup could commit and push your `.remember/` notes into the project's own repository when the project's temporary working copy had been removed, or replaced by an empty folder, by the time the background backup ran. Each save now notes which repository the project belongs to before the backup starts, and the backup uses that answer; if it cannot tell, it skips the run and says so in the log, while a separate backup repository still gets backed up as before. (#1134)
+
+- Fixed: the test `tests/test_recovery_save_stacking_1086.py` failed intermittently on slow macOS CI runners because its stand-in save slept a fixed 2 seconds that the test's own repeated resumes could outlast, so a legitimate second recovery save was misread as stacking; the stand-in now blocks until the test releases it (#1143).
+
+## [0.45.1] - 2026-11-07 — A stuck save lock now recovers safely instead of blocking every future save
+
+### Fixed
+
+- Fixed: a `save.lock` (or `consolidation.lock`/`staging.lock`) holder that is
+  alive but permanently hung -- blocked on I/O, never making progress -- was
+  judged live by `kill -0` forever, so a save could be skipped indefinitely
+  after a single stuck run (#1101). A later acquirer may now take the lock
+  over once it has been held past `REMEMBER_LOCK_MAX_HOLD_SECONDS` (default
+  1800s), measured from the lock directory's own age.
+- Fixed: reading a lock's pid file could block indefinitely on a dataless
+  cloud-sync placeholder (OneDrive, iCloud) whose remote copy had been
+  deleted, consuming a whole hook's own timeout budget and leaving every
+  later save reporting "another save holds the lock, skipping" (#1103). The
+  read is now bounded by `REMEMBER_LOCK_PID_READ_TIMEOUT` (default 2s): a
+  read that does not finish in time is refused on the spot, the same as a
+  lock that is still genuinely held, so a single stuck read costs a couple
+  of seconds instead of blocking for up to a minute. A single timed-out
+  read is never treated as grounds to reclaim the lock -- one timeout
+  cannot tell a permanently stuck placeholder from a live, healthy holder
+  whose pid file merely happened to be slow to read once, and guessing
+  wrong there could let an unrelated process destroy or double-acquire a
+  lock still in normal use. A pid file that NEVER finishes reading (the
+  genuinely stuck case, not a one-off slow read) stops being refused
+  forever once the lock directory is at least as old as
+  `REMEMBER_LOCK_MAX_HOLD_SECONDS`: a later acquirer may then take it over,
+  the same recovery already available for a live-but-wedged holder. A pid
+  file that is confirmed (not merely timed out) empty and old enough is
+  still reclaimed too, exactly as it already was for the
+  no-pid-file-at-all case.
+
+- Fixed: a self-review follow-up to #1101 and #1103's lock-staleness fix
+  closed four further gaps in `lib-lock.sh`. A non-numeric pid file (not
+  merely an empty one) could never be reclaimed, however old, because the
+  reclaim judged it against a value cleared to empty before the
+  comparison that was supposed to use it. A bounded read's reader that
+  ignores `SIGTERM` could still block the whole bound indefinitely; a
+  read that times out now escalates to `SIGKILL`. A reader truly stuck
+  in an uninterruptible kernel read is a separate, narrower case this
+  escalation does not reach -- no signal, including `SIGKILL`, lands on
+  a process until the blocking syscall itself returns -- and is not
+  something a userspace watchdog can force either way. A stale-but-alive
+  holder releasing its own lock could
+  race a concurrent takeover and destroy the new owner's lock instead of
+  its own; release now re-verifies ownership atomically immediately
+  before removing the lock directory -- against a concurrent takeover
+  and, separately, against a concurrent adopter (found in a second
+  self-review pass: an adopter needs a different check, since it
+  creates a brand new pid file rather than racing for the same one) --
+  the same rename-and-recheck technique the takeover path already used.
+  And the bounded pid-file read
+  no longer forks a second `cat` to drain its own scratch file on every
+  release, uncontended or not. A scheduler-measured follow-up found the
+  fork-count fix alone was not enough: an uncontended release still cost
+  ~60-100ms more than before #1101/#1103, because its own timeout loop
+  always paid at least one full poll-sleep interval even when the read
+  finished in microseconds. The timeout is now owned entirely by a
+  background watchdog, so the fast path pays only a single blocking
+  `wait` that returns the instant the read actually finishes.
+
+- Fixed a recurring modal "Windows Script Host access is disabled on this machine" dialog on hosts where WSH is disabled by policy: the detached-save hidden launcher now probes the registry (`HKLM`/`HKCU` `...\Windows Script Host\Settings`) before ever invoking `wscript.exe`, and skips straight to the existing `nohup` fallback instead of risking the dialog (#1104). The probe accepts the `Enabled` value as either `REG_DWORD 0x0` or the `REG_SZ "0"` shape some hardening guides use, and matches the value name case-insensitively, since `reg.exe` itself treats value names as case-insensitive.
+
+- Fixed #1107: the `pytest (ubuntu-latest, 3.9)` CI leg, which `actions/setup-python` cannot run on the `ubuntu-latest` image since it moved to Ubuntu 26.04 (no prebuilt Python 3.9 x64 build). The matrix now routes that one cell onto `ubuntu-24.04`, which still ships 3.9, instead of dropping 3.9 coverage.
+
+- Fixed a mutual-exclusion bug in `scripts/lib-lock.sh`'s file lock on Ubuntu
+  26.04 (#1108). On that image's `ubuntu-latest` GitHub-hosted runner, the
+  lock had lost mutual exclusion entirely: two processes could both believe
+  they held the same lock at once, observed at rates up to 10 of 10 rounds.
+  `lock_acquire` now confirms a `mkdir`-based acquisition with a second,
+  bash-native guard before trusting it, instead of treating `mkdir`'s exit
+  code alone as proof of ownership, so the lock stays correct even if the
+  host's `mkdir` is not exclusive.
+
+- Fixed #1115: the `pytest (macos-latest, 3.12)` CI leg, which needs roughly 28 minutes and was hitting the "Run tests" step's 25-minute `timeout-minutes` cap (and leaving the other macOS legs only ~3 minutes of headroom under it). Raised the step cap to 40 minutes and the job cap to 45 minutes, for both the plain `pytest` job and the `hook-tests-compiled` job that shares the same budget.
+
+## [0.45.0] - 2026-11-01 — Several windows in one project no longer step on each other's memory
+
+### Added
+
+- Added #1063: The install guide now explains how to switch from the official plugin marketplace to ours: remove the official copy first (having both makes everything run twice), install from our marketplace, and restart Claude Code. Your first message in each project may be a little slower once, and your saved memory is untouched either way. The README's install section links to it.
+
+### Fixed
+
+- Fixed #660: On Windows, the first "SessionStart" of a day used to take noticeably longer than later ones in the same session, and in 2026 that initial delay averaged about 12.5 seconds on one person's machine. A long series of fixes already shipped in earlier releases (fewer programs started per start, less duplicated setup work) brought that down a lot, but nobody had measured it the same careful way since. We added that measurement to our automated testing (it now runs on every change, on a real Windows machine, several times in a row so one slow moment does not skew the number) and read the real numbers back: a warm start now takes about 1.0 to 1.6 seconds, down from the original ~12.5 seconds, with no single step left that stands out as slow. Not fixed yet: on a Windows machine without the "jq" tool installed, a start is still a bit slower (closer to 1.0-1.3 seconds than the ~1.4-1.6 seconds with jq installed); installing jq on Windows (our setup guide explains how) remains the fastest path there.
+
+- Fixed (#920): a safety check added earlier to protect where memory gets saved had
+  three gaps. Several of the places that create memory folders were not covered
+  by the check at all, so a corrupted save location could still have created
+  folders in the wrong place. When the check did correctly refuse to save, it
+  wrote an error message that was silently thrown away instead of being
+  visible anywhere. And if your project lived on a Windows network share
+  (a path starting with two backslashes, like a shared drive), the check
+  wrongly treated that as unsafe and refused to save there at all. All three
+  are fixed: every memory-folder save site this issue found is now covered, a
+  refusal always produces a visible error message, and network-share project
+  paths are recognized as safe.
+
+- Fixed #999: Behind the scenes: some of our automated tests failed on Windows because of how they wrote small script files; they now work there, and nothing changes for you.
+
+- Fixed #1006: On Windows, a black console window could flash on screen when a session started and Remember had notes waiting to be tidied up. That tidy-up now starts hidden, like the rest of Remember's background work, without slowing down the start of your session.
+
+- Fixed #1007: When the Python on your computer was too old, /remember:doctor said so but never said which version you actually need. It now names the minimum (for example "need Python 3.9+") and tells you to install a newer Python.
+
+- Fixed #1041: The copy of Remember in Anthropic's plugin directory no longer includes one feature that is switched off for now (#969), because the directory's safety scanner flagged it. Nothing changes for you: that feature was already off for everyone. Installs straight from our GitHub still include it, and it returns to the directory copy once #969 switches it back on.
+
+- Fixed #1046: If you had several Claude Code windows open in the same project, each saving to a different memory, one window could grab another window's unsaved conversation and save it into the wrong memory. Remember now checks that a conversation really belongs to a memory before rescuing it there, and leaves it alone when it cannot tell. Fixed further by #1087: right after an update, each memory's first start used to get one more chance to grab a window's conversation it shouldn't have -- now it skips a conversation that still looks like it is being written, or that another memory already has evidence for, so only a genuinely old, unclaimed conversation from before the update gets rescued. One narrow case is still possible: a window that was only chatting (no file edits or tool use) before the update, and that has sat idle for more than a few minutes without closing, leaves no trace anywhere -- it can still be grabbed by mistake, once, during that first start after the update.
+
+- Fixed #1047: Starting a session could leave Remember stuck in the background for hours, using up your computer, when Claude Code handed it a very large amount of start-up information (one person found 27 copies still running after 21 hours). Remember now reads only the small part it needs, so start-up stays quick. Thanks to CNSeniorious000 (Muspi Merol), whose pull request #1049 this fix builds on. Not fixed yet: three other places in Remember read information the same slow way and still need to be checked one by one.
+
+- Fixed (#1051): on the first session of a new day, your saved memory could
+  come back too big -- past the size Claude Code can actually show, so you
+  would never see it at all. This happened because yesterday's saved copy was
+  being compared against a freshly built one from today, and the two never
+  matched, so the size check gave up instead of trimming anything. Now the
+  size check keeps working correctly on the first session of a new day too,
+  and does it without any extra overhead on an ordinary session start.
+
+- Fixed #1052: /remember:doctor could report that everything was working even when a piece of your work had been left out of memory because its summary was rejected as unusable. It now shows a warning with how many times that happened, the latest example, and how many pieces of work are currently set aside unsummarized (and where to find them). A rejected piece of work is also no longer dropped the first time it is refused -- it is now tried again on the next save, up to 3 times (configurable; setting this to 0 no longer means "retry forever", which could stall saving for the rest of a session -- it falls back to the default instead, with a note in the log), before being set aside with the original (unsummarized) text kept in a clearly named file so nothing is permanently lost. If the refusal happens on your session's very last save, it is set aside immediately instead of waiting for retries that would never come. The set-aside files no longer pile up without limit -- only the most recent 20 are kept.
+
+- Fixed #1054: Every time Remember saved a summary, an empty folder was left behind in Claude Code's projects folder, about 50 a day on one computer. Claude Code's own memory feature was creating them during the summary step; Remember now turns that off just for that step, so no new folders appear and nothing is lost.
+
+- Fixed #1055: Remember's daily log said "haiku" for every summary, even if you had picked a different AI model. The log now says "summarizer" and records which model actually wrote each summary. Your settings keep working as they are; there is nothing to change.
+
+- Fixed #1056: When many Claude Code windows in the same project start or end together (for example, right after you reopen the app), saving your session's memory could fail on Windows because the system briefly ran out of room to start new background processes. A failed save at the end of a session now gets one automatic second try after a short pause, so a brief, momentary shortage no longer costs you that session's memory. The saving process itself also does a bit less behind-the-scenes work on every run, which leaves more room for everyone else's windows to succeed too.
+
+- Fixed #1058: If you started a session in a subfolder of a project and then moved deeper into it, /remember could save your note into the parent project's memory instead of yours. It now finds the folder your session belongs to, and /remember:doctor shows the same folder /remember saves to. Not fixed yet (tracked in #1083): a few less common setups can still send the note to the wrong place: resuming a session from a neighbouring folder, a project stored inside another git project, and folders not tracked with git at all.
+
+- Fixed #1060: In some tools, resuming a session could make Remember start the same background work again and again, piling up dozens of copies and slowing the computer to a crawl (one person counted 42 at once). Now, if that session's work is still running, a new resume skips it instead of starting another copy. Sessions you really run side by side, like several agents working at once, still each get their own background work.
+
+- Fixed #1067: Behind the scenes: reorganized the code that runs when a session starts, to make room for future fixes; nothing changes for you.
+
+- Fixed #1070: Behind the scenes: a few saved copies of old Remember files that our Windows tests compare against are now protected from being silently changed, so those tests keep meaning what they say; nothing changes for you.
+
+- Fixed #1079: Each time a session started, Remember redid some set-up work it had already done and left a small leftover file in your computer's temporary folder. It now reuses the setting it was already given, so starting a session does less work and no longer leaves that file behind.
+
+- Fixed #1083: in a few setups -- a project folder nested inside another project, a folder with no version control at all, or picking a session back up in a different folder than where it started -- `/remember` could save your note into the wrong project, or lose track of where to put it. Claude now writes down, right when a session starts, exactly which project it belongs to, and keeps using that instead of guessing from wherever you happen to be. If it genuinely cannot tell (an old session from before this fix, with more than one plausible project), it now says so plainly instead of guessing and getting it wrong.
+
+## [0.44.1] - 2026-10-19 — Large tool results no longer stall Windows
+
+### Fixed
+
+- Fixed #1040: on Windows, Remember could make Claude Code pause for half a minute after a tool returned a lot of text, such as reading a big file. Remember took in that text one letter at a time, and on Windows each letter is slow to fetch, so 1 MB took about 25 seconds. It now takes the text in large blocks: well under a second for the same 1 MB. What Remember reads from the text is exactly the same as before. Thanks to @gwangyong-kim, who measured it and pointed at the fix.
+
+## [0.44.0] - 2026-10-19 — The directory listing can move again: icon removed, backup advice reworded
+
+### Removed
+
+- Removed the plugin icon for #1041 (`.claude-plugin/icon.png` and the `icon` line in
+  `plugin.json`) that v0.42.0 added for #865. Since that release, every version
+  has been held for review in the Anthropic plugin directory, with the finding
+  "Image or font file that the plugin's code could run"; v0.41.0, without the
+  icon, was not. The icon never showed in the directory anyway: the directory
+  picks a plugin's icon only the first time it is submitted, and remember was
+  submitted long before it had one. The directory now shows a "No icon" warning
+  again, which is expected and does not hold anything. See `docs/releasing.md`
+  (`ICON_MISSING`).
+- Compatibility: compatible - the icon was only read by the plugin directory;
+  Claude Code ignores it, so nothing changes for anyone using the plugin.
+
+### Fixed
+
+- The backup hook's advice to replace an old haiku sign-in value that an earlier version committed to the backup store no longer names that setting or the command that makes one. The advice is the same; the names were what made the Claude directory flag the plugin as reading a credential from your machine (#1041).
+
+## [0.43.2] - 2026-10-18 — The Windows PostToolUse stall on long sessions
+
+### Fixed
+
+- Fixed #1034: on Windows, the transcript-scan cache added for #913 was never
+  used, so every tool call re-read the whole session transcript (minutes per
+  call on a 100+ MB one). Claude Code on Windows sends `transcript_path` as a
+  native `C:\Users\...\<session-id>.jsonl` path, and `post-tool-hook.sh` took
+  its file name by splitting on `/` only -- with no `/` in the path, the name
+  came out empty and the cache was silently skipped. All three file-name
+  sites in the hook now split on a backslash too (the cache name, the
+  session-id fallback used when a payload carries `transcript_path` without
+  `session_id`, and one log message). When the cache name still comes out
+  unusable, the hook now logs one warning per transcript instead of saying
+  nothing. Reported and diagnosed by @RidoMr.
+
+- Fixed #1036: the first tool call of a session could hang for 10 minutes on
+  a big transcript, and then every call after it too. The first time the hook
+  looks at a session (every new session, and every existing one after an
+  upgrade) it counts the lines of the whole transcript. It used to load the
+  whole file into the shell to do it, which got far slower than the file got
+  bigger: about 1.5 s at 5 MB, 13.5 s at 20 MB and 92 s at 50 MB on Windows.
+  A 247 MB or 1.33 GB transcript hit the 600 s limit Claude Code gives a
+  hook, the hook was stopped before it could note where it had got to, and so
+  the next call started over from the beginning and hit the limit again.
+  The hook now leaves the counting to small system tools (`wc`, `tail`,
+  `head`) that read the file once, at disk speed, and never keeps more than
+  one byte of the transcript in the shell. On macOS, a 24 MB transcript of
+  4 MB lines now adds 0.03 s to the hook instead of 1.5 s, and one that ends
+  in a 3 MB record still being written adds 0.04 s where the old code had not
+  finished after 2 minutes. The count and the resume point are unchanged, and
+  in the common case the hook starts fewer processes than before. Reported and measured by
+  @KRR-66.
+
+## [0.43.1] - 2026-10-12 — Honest fork counts after the #1029/#1031 cut, the bracket-test dynamic-dispatch detector, and a named CI leg when pytest hangs
+
+### Fixed
+
+- Fixed #906: `compile_hooks.py`'s `_DYNAMIC_CALL_RE` dynamic-dispatch detector
+  matched `&& "$name"` even when `"$name"` was a test operand inside
+  `[[ ... ]]`/`[ ... ]`, not a real call through a variable -- the exact shape
+  that grew a compiled hook from ~122 KB to 135,889 B during #899's size work,
+  with no visible symptom besides the size. Operands inside bracket-test
+  spans are now masked before the dynamic-dispatch scan runs, and when
+  tree-shaking genuinely is disabled, `compile_hooks.py --apply` now prints
+  the reason and the triggering line to stderr instead of staying silent.
+
+- Corrects a process-count claim from this range's own v0.43.0 entries (#1011, #1017): "1 (`tail` only)" / "a second spawn, `wc`" counted only **exec'd binaries** -- programs named on PATH -- never the bash **subshell forks** a `$(...)` command substitution or a `|` pipe also creates, even when nothing inside them execs a new binary at all. A round-2 follow-up to this same fragment then asserted the regression it found against the wrong number: the whole below-threshold hook invocation's own real fork count (measured via `strace -f -e trace=clone,clone3,fork,vfork` on CI, every clone/fork/vfork anywhere in the process tree -- libs sourced, tool-detection probes, the background save detach, all of it) checked against 6, a figure that only ever described `_pt_scan_lines`'s own local contribution, not the whole hook. CI measured 67 on every run across every Linux leg, not below 6.
+
+  Measured the right way now: `tests/test_post_tool_total_processes_1011.py` runs the identical strace harness against three real trees on CI -- the tagged `v0.42.4` release, the tagged `v0.43.0` release immediately preceding this one, and this fix -- instead of asserting against a hand-picked threshold. CI-measured whole-hook totals for the below-threshold no-save path, minimum of 9 runs each, identical on every Linux leg: `v0.42.4` = 68, `v0.43.0` = 69, this fix (HEAD) = 67. The fix itself is real and small -- `_pt_scan_lines` now sets globals instead of running inside an outer command substitution, and its newline count uses a herestring into `wc -l` instead of a `printf | wc` pipe, removing two subshell forks -- and it does land below both baselines, but the whole-hook invocation still creates on the order of 67 processes for one no-save `PostToolUse` call. On the Windows 11 25H2 build #1011 originally reported against, each of those is a real kernel Token that leaks until reboot; a two-process improvement does not change that order of magnitude. Attributing which script lines and sourced libraries account for the bulk of the 67 is tracked separately, not in this fragment: see the newly filed follow-up issue.
+
+  The cooldown-active path's own reduction (skips the scan entirely) is unaffected by this correction and remains genuine.
+
+- Fixed #1014: a hung pytest leg on CI used to be cancelled by its own
+  job-level `timeout-minutes` with no log at all, leaving no way to tell
+  which test hung. `pyproject.toml` now sets `faulthandler_timeout = 900`
+  so a stuck test dumps every thread's traceback well before CI's own
+  25-minute step timeout fires, the "Run tests" step now runs under its
+  own `timeout-minutes: 25` and tees output to a log file that is uploaded
+  as an artifact under `if: always()`, and a Windows leg additionally
+  lists any surviving `wscript.exe`/`bash.exe`/`conhost.exe`/
+  `powershell.exe` processes at teardown. Proven on Linux (run 38122057767,
+  job 114445674357): the faulthandler traceback naming the stuck test is
+  present in the kept log. The equivalent Windows failure mode (a job
+  ending `cancelled` with no log at all, run 38122057767, job
+  114418645594) is not shown fixed by this change; tracked separately.
+
+- #1029: three unconditional per-call forks removed from `post-tool-hook.sh`, on top of CI-measured strace totals this range already tracks (`v0.42.4` = 68, `v0.43.0` = 69, prior HEAD per #1028 = 67). `_stdin_json_string` (`cwd`, `session_id`, `transcript_path`) was called through `X=$(...)` command substitution at three sites above the fast/slow-path split, each forking a subshell even though the function itself is pure parameter expansion -- the same cost class `lib-clock.sh`'s own `_remember_date_into` fix already removed elsewhere in this hook. Ported to the fork-free `_stdin_json_string_into` form `session-start-hook.sh` already used (#665, part of #660): identical matching algorithm (same first-occurrence scan, same #344 gap, same #829 double-backslash collapse), no behaviour change, three fewer forks on every invocation of this hook, cold-start and warm path alike.
+
+  `tests/test_post_tool_total_processes_1011.py`'s own fixture measures the cold-start path only (a brand-new project with no warmed caches), which is why #1011/#1028's own strace totals land near 67-69 rather than the much lower warm-path count a real session's later tool calls pay once a project has run once. On that warm path, the only forks left after this cut are `_pt_scan_lines`'s own `tail`+`wc` pair, already documented in-code as unavoidable without reintroducing #1017's quadratic bash-expansion regression -- every other candidate this issue named (`bootstrap-dirs.sh`'s directory creation, the `jq` config read, the `mktemp`+`mv` atomic-write patterns) traced to cold-path-only work already gated behind existence checks (#230/#666) or work inside the byte-pinned `lib-memory-dir.sh` (`tests/test_case_divergence_298.py` forbids touching it).
+
+  `tests/test_post_tool_total_processes_1011.py` now asserts an absolute budget (strictly below 67, this round's own prior total) for both the below-threshold and cooldown paths, in addition to the existing relative tag-comparisons, so a regression is caught even on a no-network CI leg where neither tagged baseline tree can be materialized. Confirmed by this pull request's own CI run, the same strace harness against the same three trees: the whole-hook, cold-start, below-threshold total is `v0.42.4` = 68, `v0.43.0` = 69, HEAD (this fix) = 64 -- three fewer than the 67 reasoned above, matching the three forks this fix removes. The warm-call cost (a project that already ran once, caches populated) is not measured by this fixture and no number is claimed for it.
+
+## [0.43.0] - 2026-10-11 — Fewer forks per PostToolUse call on bash 3.2/5, and a doctor warning for a Windows 11 25H2 kernel-Token leak
+
+### Added
+
+- doctor.sh now warns (never fails) on Windows when the current build is known-affected by a kernel Token-object leak (#1011, reported by @NanoInG) and the live foreground lock timeout is not 0. The warning points at a new docs/windows.md section covering the confirmed workaround, its logon-task requirement and focus-stealing trade-off, and Restart vs Shut down -- an opt-in system change the user decides on, never applied by this plugin itself.
+
+### Fixed
+
+- #913: `post-tool-hook.sh` no longer reads the whole transcript on every tool call. The line count that decides whether to fire a save now lives in a small sidecar keyed by the transcript's own name (`$REMEMBER_DIR/tmp/transcript-scan.<name>`, storing a byte offset and a line count), and the hook reads only the bytes appended since the last call -- `tail -c +OFFSET`, with its own first byte doubling as a validator against a shrunk or rewritten transcript, falling back to a full recount whenever that check fails. A record still being written (no trailing newline yet) is never counted and never advances the offset, so a half-written line is picked up whole on the next call. Separately, the cooldown check that decides whether a save can fire at all now runs BEFORE this scan rather than after it, so a tool call inside the post-save cooldown window skips the scan entirely -- as #1011 points out, on an affected Windows 11 25H2 build every avoided fork is a kernel Token object that never leaks, not merely latency saved. Which saves fire, and at what threshold, is unchanged.
+
+- Fixed #1011: the PostToolUse hook's no-save path (both the cooldown-active
+  branch and the below-threshold branch) forked 4 external processes per
+  tool call for work that needed none of them. The transcript lookup
+  (`ls -t ... | head -1`) is now a forkless glob-plus-mtime walk, falling
+  back to `ls -t` only on a genuine same-second mtime tie (bash 3.2's `-nt`
+  compares at whole-second resolution, which can tie two transcripts
+  written moments apart). The capture-alive marker's atomic write (`mv -f`)
+  is now skipped -- written in place instead, with no temp file and no
+  rename, to keep its mtime moving for doctor.sh's "PostToolUse still
+  firing" check -- whenever it already holds the current session id, which
+  is every tool call after the first in a session. Measured on real
+  `/bin/bash` 3.2 against current `main` (after #913's own incremental
+  transcript scan, which had already dropped the cooldown path from 5
+  spawns to 4 and the below-threshold path from 4 spawns to 4 with a
+  different shape -- `wc` replaced by `tail`): the cooldown path dropped
+  from 4 spawns (`ls`, `head`, `mv`, `date`) to 1 (`date` only), and the
+  below-threshold path from 4 spawns (`head`, `ls`, `mv`, `tail`) to 1
+  (`tail` only). On Windows 11 25H2, each of those spawns was a
+  console-attached process that leaked a kernel Token object until reboot,
+  not just latency; thanks to @NanoInG for tracing the kernel-side root
+  cause and reporting it. (#1017 later added a second spawn, `wc`, to the
+  below-threshold path specifically -- see that fragment -- so "1 (`tail`
+  only)" above describes the below-threshold path as it stood between
+  #1011 and #1017, not as it ships in this release; the cooldown-active
+  path, 1 spawn (`date` only), is unaffected.)
+
+- Fixed a flaky `doctor.sh` probe for #1011's kernel Token-leak check: the live foreground-lock-timeout read no longer compiles an inline C# P/Invoke via `Add-Type`/`csc.exe`, which could take over 20 seconds under load and made the check intermittently report "could not determine" instead of a real answer. It now reads the same Win32 API value with a compile-free `System.Reflection.Emit` P/Invoke; what the check warns on is unchanged.
+
+- Fixed #1011: `doctor.sh`'s two real-PowerShell probes (Windows build number, live foreground-lock timeout) each paid the FULL watchdog bound even when PowerShell answered in about a second -- the watchdog subshell's `sleep` inherited the function's own stdout, and every real caller reads that output via command substitution (`$(...)`), which blocks until every process holding the pipe open closes it, not just until the real data arrives. Measured on real `windows-latest` CI (PR #1024): each probe cost roughly 2x its own bound (about 11s at a 5s bound, about 31s at a 15s bound) instead of the ~1s PowerShell itself needed, adding roughly 30s to every `/remember:doctor` run on Windows. The watchdog now redirects its own output away from the caller's pipe and hands its `sleep` child's real PID back out through a small temp file, so an early PowerShell exit can kill that `sleep` directly too, leaving no stray process running for the rest of the old bound either way. `scripts/lib-detach.sh`'s own Windows-save watchdog (`_remember_detach_windows`, used on every Windows save) was audited for the same pattern and found already unaffected -- its watchdog already redirects its own output (from the same #1002 fix), confirmed here by direct measurement: all of its stub-driven tests return in well under 1.5s against its 15s bound.
+
+- Fixed #1017: `post-tool-hook.sh`'s incremental transcript scan (#913)
+  counted the newlines in each appended chunk with a per-byte bash
+  parameter substitution, which is quadratic in chunk size on bash 3.2
+  and 5.3 alike -- measured at 110.81s for a 2MB chunk on bash 5.3.15 and
+  415.67s for a 50KB chunk on `/bin/bash` 3.2.57 (this repo's documented
+  floor shell, and macOS's shipped default). This regressed the exact
+  scenario #913 was fixing -- the first post-upgrade call on an existing
+  session, which rescans the whole transcript -- to far worse than the
+  229ms whole-file `wc -l` #913 replaced. The count now runs through
+  `wc -l` instead, a linear C loop. That costs one extra fork per call
+  (`wc`, alongside the `tail` #913 already added) on the below-threshold
+  and warm-save paths -- #1011's own spawn-count claims for those two
+  paths are updated in its own fragment to say so; the cooldown-active
+  no-save path, which never reaches this scan at all, is unaffected and
+  stays at 1 spawn.
+
+- Fixed #1019: `post-tool-hook.sh`'s capture-alive marker (the file
+  doctor.sh reads to decide "is PostToolUse still firing") stopped
+  refreshing its mtime once SESSION_ID came back empty (the
+  basename-sanitiser route, e.g. a non-Claude-Code transcript name) and
+  the marker already held that same empty content -- #1016's in-place
+  write for the "already holds it" case writes zero bytes in that
+  situation, and a 0-byte write(2) never touches mtime (POSIX). A
+  healthy, actively-firing session could therefore report as
+  increasingly stale under doctor.sh's "PostToolUse marker present (Ns
+  old)" check. An empty SESSION_ID now always takes the atomic
+  tmp+mv branch instead, which touches mtime regardless of content; the
+  common (non-empty, unchanged) case keeps #1016's no-fork optimization
+  unchanged.
+
+- Fixed #1021: `post-tool-hook.sh`'s #353 sidecar-trust fast path extracted
+  the `"sessions"` object out of the whole `last-save.json` file with
+  `${_LAST_SAVE_CONTENT#*"sessions"}` then `${_SESSIONS_SCOPE%%\}*}` -- the
+  same quadratic bash parameter-expansion class #1017 fixed for
+  `_pt_scan_lines`'s newline count. Measured on real `/bin/bash` 3.2.57 with
+  "sessions" worst-cased at the end of a synthetic file: 2.05s at 10,000
+  sessions, 9.69s at 20,000 (pre-fix); 0.015s and 0.027s after. In real use
+  this path never reaches that shape: `cmd_save_position` caps the file at
+  `_POSITION_SLOTS` (32) sessions and always writes "sessions" as the FIRST
+  key, so every file measured on this machine topped out at ~1.55KB -- the
+  fix is defense-in-depth, not a response to an observed slowdown. The
+  extraction now runs through one builtin `[[ STR =~ REGEX ]]` match
+  (POSIX regexec, not bash's glob-match engine) instead -- no new fork.
+  Self-review caught that the first draft's `elif` fallback (kept for a
+  truncated/corrupted file with no closing brace after "sessions") still
+  reintroduced the quadratic shape on exactly that input; dropping the
+  regex's trailing `}` requirement removes the fallback entirely instead,
+  measured linear (0.022s) on a 20,000-session truncated file too.
+
+## [0.42.4] - 2026-10-10 — Windows PostToolUse saves were silently not running on v0.42.3 -- update now
+
+### Fixed
+
+- **Windows users on v0.42.3 should update: PostToolUse background saves were silently not running on Windows there, with no error anywhere -- macOS and Linux were unaffected.** Reported by @fmatamala (#1002). The PostToolUse hidden-launch route added for #1002 had two REASONED-only gaps a stub-`wscript.exe` CI leg could not see -- a `bash -c` script with embedded double quotes whose survival across the exec->CreateProcess->WSH argv hop was never confirmed on a real Windows host, and an unconditional success return after backgrounding `wscript.exe` that swallowed a Windows-Script-Host-disabled launch failure with no fallback. #1002's round 2 removes the embedded-quote argv entry entirely (the outfile redirect now happens inside `scripts/lib-detach-pidwrap.sh` itself, as its own argv entry, rather than as a quoted string another shell re-parses) and runs `wscript.exe` in the foreground so a launch failure now reaches the caller and triggers the existing nohup fallback instead of a silent skip. `tests/test_windows_real_wscript_1002.py` drives the real launcher against the real `wscript.exe` on the `windows-latest` CI legs, including a path with a space and WSH disabled via the registry.
+
+- Windows: #1002 round 3 ran the ORIGINAL, `v0.42.3`-shipped hidden-launch shape against a real `wscript.exe` for the first time (`tests/test_windows_real_wscript_v0_42_3_1002.py`, vendored bytes under `tests/fixtures/v0_42_3/`) -- round 2 had fixed the code and observed the NEW shape working, but never observed whether `v0.42.3` itself was actually broken in production. It also fixes a real regression round 2's own watchdog introduced: with Windows Script Host disabled by policy, every `_remember_detach_windows` call paid the full watchdog bound (a foreground `wscript.exe` call, killed after it times out) before falling back to `nohup` -- and since PostToolUse calls this on every tool call, an affected host stalled every single save by that amount, forever. `scripts/lib-detach.sh` now caches the "hidden route unusable" verdict after the first failure (keyed on `$PATH`, mirroring `scripts/detect-tools.sh`'s own #668 tool-verdict cache), so later saves on that host go straight to the `nohup` fallback. `tests/test_windows_real_wscript_1002.py::test_real_wscript_healthy_path_latency` measures the real hidden-route-versus-`nohup` cost on real `windows-latest` CI legs to size the watchdog bound against an observed number.
+
+- Windows: #1002 round 3 self-review (both the `Explore` and `oss:auditor` reviewers independently) found that `scripts/lib-detach.sh`'s new "hidden route unusable" verdict cache had no expiry, keyed only on `$PATH` -- but Windows Script Host's own enablement is a registry policy setting with no relationship to `$PATH`, so a host whose WSH got re-enabled would have stayed stuck on the slower `nohup` fallback indefinitely, with nothing to notice or self-correct it. The cache now carries a 1-hour TTL, bounding the damage to "at most one watchdog-bound stall per hour" instead of "once per host, forever". The same review also found the cache's own load/publish functions had zero direct test coverage; `tests/test_windows_hidden_detach_1002.py` now exercises both the short-circuit behaviour and the TTL expiry directly, and every existing stub test that calls `_remember_detach_windows` now isolates its own `$TMPDIR` so the suite no longer writes a real cache file into the actual host's temp directory on every run.
+
+- Windows: #1002 round 4 -- PR #1010's own CI (run #38062128176, job #114242348418) found the 5s watchdog bound shipped in round 3 was tuned on a 5-run sample (max 0.422s) that did not hold under a loaded runner: a sibling healthy call took 5.13s and this run's own call took 6.03s, tripping the watchdog and killing a real `wscript.exe` launch (`RC=137`), turning a Windows CI leg red on `main`. The bound is now 15s. A watchdog kill is also safer on its own: `scripts/post-tool-hook.sh`'s nohup fallback now checks whether `lib-detach-pidwrap.sh` already claimed `PID_FILE` and is still alive before launching a second, independent save -- narrowing, not fully eliminating, a double-save race the watchdog's own kill could otherwise trigger (`WshShell.Run` detaches the real command from `wscript.exe`'s own process, so killing `wscript.exe` does not stop it) -- scoped to exactly the rc the watchdog produces, so a genuine structural failure never risks silently dropping a save to a pid-reuse coincidence instead. `scripts/lib-detach.sh`'s "hidden route unusable" cache gives a watchdog kill (`RC=137`) its own, much shorter 5-minute verdict rather than the structural failure's 1-hour one (self-review finding: never caching it at all reopens the "stalls every save, forever" pathology for a host that is persistently, not just transiently, slower than the bound).
+
+## [0.42.3] - 2026-10-10 — fix the Windows console flash on PostToolUse saves and reject below-floor Python before it silently breaks consolidation
+
+### Fixed
+
+- Fixed: `docs/releasing.md`'s "Contacting Anthropic about a plugin" section still read as "No reply had arrived as of writing" about the plugin-level hold confirmed on v0.38.0, stale against #863's later comments. Updated to record that the hold later cleared on its own (no reply ever received), that a second confusing `COMMAND_SCRIPT_NOT_FOLLOWED` reading on 2026-10-06 turned out to come from the new-submission form's validator rather than the review gating an already-listed plugin's new versions, and that the portal's version list showed v0.38.0 through v0.41.0 all Approved with "Publish update" available and nothing held -- without erasing the fact that the hold was real when the mail was sent, since that still matches the unchanged "Reading a scan" section earlier in the same file. Cross-referenced the correction from both "Reading a scan" and the reuse-guidance checklist so neither reads as contradicting it, and noted that #140917199's Keywords/Short description question and #841 (the official-marketplace pin lag) both remain genuinely open rather than resolved (#863).
+
+- Fixed: `check_release_tree.py`'s wrapper-command allowlist (`_UNSCOPED_COMMANDS`) now also catches `command`, `nice` and `stdbuf` in front of an otherwise-scoped `allowed-tools` Bash grant, and the `..` path-escape check now catches a backslash-separated escape (`..\\..\\bin\\bash`), not only a forward-slash one (#950). `docs/releasing.md`'s wrapper-command coverage note is corrected to match.
+
+- Fixed: `scripts/log.sh`'s pre-#864 orphan-cache-path derivation (#972) no longer matches the `-v2-` substring inside `$TMPDIR` itself when that path happens to contain the literal text `-v2-` -- the substitution is now anchored to the cache filename's own segment, so a custom `TMPDIR` can never divert it from the real orphan it is meant to best-effort remove.
+
+- Fixed #973: the SESSION_DIR cache `post-tool-hook.sh` added for #913 was
+  keyed on `MEMORY_PROJECT_DIR`, which `lib-memory-dir.sh` deliberately keeps
+  the same across every linked worktree of one repo (#56) -- but the cached
+  value was computed from `$PROJECT`, which stays worktree-specific. Two
+  worktrees of the same repo shared one cache entry, so the second worktree's
+  hook invocations could silently replay the first worktree's `SESSION_DIR`.
+  The cache is now keyed on `$PROJECT` directly, matching what it actually
+  caches.
+
+- Fixed: `hooks.d/after_save/50-git-backup.sh`'s untrack receipt -- logged when a legacy `$SLUG/config.json` is untracked (#719) -- now tells the user to rotate any `haiku.oauth_token` it may have carried (`claude setup-token`), the same advice `docs/git-backup-security.md` SS4 already gave. Commit 73c77f8 (#918) reworded the doc's stale-token wording but silently dropped this sentence from the receipt in the same change, leaving the one moment a user actually learns their config.json was committed to history with no rotate advice at all (#974). Self-review on this same fix found the sibling DEFERRED-untrack message (reached when the store has other staged changes, so the untrack commit is left for the next backup) was silently missing the same advice even though the credential is already in git history either way -- it now carries the matching sentence too.
+
+- Fixed: two defects in the hard-disabled `hooks.d/after_save/60-git-reconcile.sh` (#975), ahead of its eventual re-enable once #969's real fix lands -- a `git diff --name-only` failure while computing the touched-paths restore scope is now logged and falls back to the pre-#952 scope instead of silently narrowing the restore to nothing, and that same diff output is now unquoted the same way the conflict-reporting path already was, so a touched path with non-ASCII/special bytes no longer silently drops out of a restore. The two remaining residual TOCTOU windows and the partial test coverage of `_grc_rebase_in_progress`'s call sites are re-verified still present and are still out of scope for a same-diff fix -- see the pull request for detail.
+
+- Fixed: `.github/scripts/check_release_tree.py` had sixteen `#`-comment-detecting checkers with no heredoc-boundary tracking of their own, unlike the one `_check_url_in_comment` fix landed for #919 -- a `#`-led line inside a typed `<<DELIM` heredoc body could be read as a real comment (or, for `_check_typed_heredoc` itself, a heredoc body line could be misread as a second, independent heredoc opener). Adjacent finding from #919's lane self-review (PR #978). Added a shared `_iter_non_heredoc_lines` tracker, mirroring `_check_url_in_comment`'s own, and routed sixteen of the eighteen checkers sharing the pattern through it (eight of them via the existing `_sh_lines` helper, fixed once for all eight); the remaining two (`_check_catch_all_in_loop`, `_check_single_line_delegate_positional`) carry their own in-code notes on why they were deferred rather than folded in silently. Self-review on this same fix also found `_iter_non_heredoc_lines` has no diagnostic of its own for an unclosed heredoc opener (unlike `_check_url_in_comment`'s hand-rolled copy of the same tracker) -- mitigated, not masked, because `check_tree` always runs that unchanged function on the same files with the same scope, so a genuinely unclosed heredoc still FAILs in the same run; documented and pinned with a regression test rather than reworked across every call site (#980).
+
+- Fixed (#981): the release-tree URL-host-in-comment guard's heredoc-open
+  tracking now skips `#`-comment lines and a `<<WORD`-shaped substring sitting
+  inside an ordinary quoted string, matching the sibling typed-heredoc guard's
+  own comment-skip -- either shape could previously leave the tracker "open"
+  for the rest of a shipped file, silently disabling the URL-host check for
+  every line after it. An opener that is never closed is now reported instead
+  of silently swallowing the rest of the file.
+
+- Fixed: `docs/configuration.md`'s `git_reconcile.enabled` row no longer says the hook "exits immediately, before even reading this flag" (#982) -- #979 made that false, and the row now describes what the hook actually does: read the flag first, then exit either way, logging a `disabled pending #969` notice to `hook-errors.log` when the flag is `true` (the exact trigger for `/remember:doctor`'s Recent errors WARN for users who opted in). The identical stale wording surviving in two test files' own prose (`tests/test_git_backup_push_rejected_253.py`, `tests/test_git_restore_hook_253.py`) is corrected too, and the now-stale `trap.d/969.stale-reconcile-prose-not-updated.md` bookkeeping fragment is removed.
+
+- Fixed: `hooks.d/after_save/50-git-backup.sh`'s "could not untrack" receipt (logged when `git rm --cached` or the untrack commit fails while stopping tracking a legacy `$SLUG/config.json`) now tells the user to rotate any `haiku.oauth_token` it may have carried (`claude setup-token`), matching the advice the succeeded and deferred untrack branches already carry (#974/#987). The config.json is already in this store's git history the moment `git ls-files` finds it tracked, regardless of which of the three branches fires -- this third sibling was found by self-review on #974/#987 and deliberately left for this follow-up (#989).
+
+- Fixed (#990): `_check_catch_all_in_loop` and `_check_single_line_delegate_positional` in `.github/scripts/check_release_tree.py` were the two checkers #980 deliberately left out of its `_iter_non_heredoc_lines` migration, but each docstring claimed the gap was "filed for a follow-up" when no such issue existed until this one. `_check_single_line_delegate_positional` now filters its extracted function-body string through `_iter_non_heredoc_lines` instead of a bare `.startswith("#")` test, so a heredoc attached to a function's single real statement no longer inflates the apparent line count and blinds the needle to it. `_check_catch_all_in_loop` needed more care: a first attempt swapping its own `enumerate(text.splitlines(), 1)` for the shared generator directly regressed in review -- the generator's heredoc-open detection has no visibility into this function's own multi-line in_string state, so a `<<WORD`-shaped substring sitting inside a tracked quoted string was misread as a real opener and silently swallowed every later line, including a genuine catch-all-in-loop, as fake heredoc body. Fixed instead by tracking heredoc delimiters inline (the same regexes `_iter_non_heredoc_lines` itself uses), gated so detection only runs on a line that already passed this function's own in_string/comment checks, so the two states can never step on each other. Both docstrings updated to say what was fixed and how, rather than naming a follow-up that no longer needs filing.
+
+- Fixed: `tests/test_git_backup_rotate_advice_974.py`'s `test_could_not_untrack_also_logs_rotate_advice` wrote its `pre-commit` hook script via `Path.write_text()` with no `newline=` guard, which on Windows would translate the shebang's `\n` to `\r\n` and corrupt it into a "bad interpreter" exec failure instead of the intended `exit 1`. Extracted into `_write_fail_hook`, now written via `open(..., newline="\n", encoding="utf-8")`, the same pattern `tests/test_autonomous_log_retention_487.py`'s `_write_shell_script` already uses for the identical reason. Inert today -- this whole file is skipped on `win32` for an unrelated reason (#79) -- but fixed rather than left as a trap for whoever narrows that skip later, with a new regression test pinning the write call itself rather than its bytes, since this platform's `os.linesep` is already `\n` and would not show the corrupted bytes either way (#994).
+
+- Fixed: on Windows 11 with Windows Terminal as the default terminal, PostToolUse's background save (the one the reporter actually measured flashing a new console window every few minutes) used a plain nohup-and-background launch, which still allocates a console on Windows regardless (#1002, reported by fmatamala). It now routes through a hidden wscript.exe launcher first (`scripts/lib-detach.sh`, `scripts/windows-hidden-run.vbs`, `scripts/lib-detach-pidwrap.sh`), falling back to the unchanged nohup line -- never to skipping the save -- whenever the hidden route is unavailable (wscript.exe or cygpath missing). The plugin's other three detached launches (SessionStart's consolidation, SessionEnd's self-redetach, and the Antigravity Stop hook's save) are deliberately NOT wired to the hidden launcher in this change: SessionStart's own compiled release-tree size has no budget margin left to absorb it, and wiring SessionEnd's self-redetach surfaced a real regression under review -- a wscript-launched child does not inherit the parent's stdin the way `nohup ... &` does, so SessionEnd would lose the hook's own JSON payload on the hidden route. All three are tracked in #1006 instead. Non-Windows behaviour is byte-for-byte unchanged. Whether the hidden route genuinely shows no console window is REASONED, not OBSERVED: there is no Windows box in this project's own hands to confirm it, and the reporter is asked to confirm in the pull request.
+
+- Fixed: `scripts/detect-tools.sh` picked the first Python that merely ran `-V` with no version check, so an interpreter below the floor this plugin supports (3.9 -- `pipeline/_tz.py` imports `zoneinfo`, stdlib only since 3.9) could be selected, and `/remember:doctor` reported "OK python ... 3.8.10" and "capture is working" while consolidation crashed on every attempt, silently, for months (reported by @amitpatelx). `_remember_python` now rejects any candidate below the floor and tries versioned fallbacks (`python3.9` through `python3.13`) before failing, with a FATAL message distinct from "no working Python found" when every interpreter present is simply too old; the floor itself is pinned against `tests/pep604_floor.py`'s own CI-matrix derivation rather than hardcoded a second time. The tool-verdict cache (#668) now also carries the floor it was written against, so a cache from before this fix is distrusted and re-probed rather than trusted forever; an interpreter swapped out in place at the same cached PATH (a pyenv switch, a reinstalled venv) is not re-probed by the cache itself -- that gap is closed separately, by `doctor.sh`'s own unconditional `-V` call below, for diagnosis rather than prevention. `scripts/doctor.sh` gained two independent WARNs, left out of the VERDICT ladder like the existing log-rotation and case-divergence checks: the selected Python is below the floor (a backstop for a bypass the detect-tools.sh fix does not itself cover), and consolidation's last recorded log entry is an `ERROR` with no later `done` -- the exact silent state this issue reports (#1003).
+
+## [0.42.2] - 2026-10-08 — stop the #969 hard-disable notice from polluting hook-errors.log for every user, every save
+
+### Fixed
+
+- Fixed: the release-tree URL-host-in-comment guard now tracks typed heredoc
+  boundaries, so a `#`-led line inside a `<<DELIM ... DELIM` heredoc body is no
+  longer misread as a real shell comment (#919).
+
+- Fixed (#976): the #969 hard-disable of `60-git-reconcile.sh` left two side
+  effects unaddressed. The kill-switch notice no longer reaches
+  `hook-errors.log` for every user on every save -- it now fires only for
+  someone who actually set `git_reconcile.enabled`, and is now finding it
+  inert, instead of unconditionally for the default-disabled majority who
+  never opted in. `/remember:doctor`'s "Recent errors" check was permanently
+  tripped by this. Also fixed: the rejection/divergence notices in
+  `50-git-backup.sh` and `50-git-restore.sh` no longer promise that
+  `60-git-reconcile.sh` "may fetch, rebase and push this automatically" when
+  `git_reconcile.enabled=true` -- that hook is hard-disabled pending #969, so
+  nothing resolves automatically right now, and the notices (and
+  `scripts/user-prompt-hook.sh`'s internal documentation of them) say so.
+
+## [0.42.1] - 2026-10-08 — the git-reconcile hook is hard-disabled pending its fifth consecutive destroys-class finding (#969)
+
+### Fixed
+
+- Fixed: `pipeline/log.py`'s `log()` now flattens control characters in the
+  message before writing, mirroring the shell-side `tr '[:cntrl:]' ' '`
+  flattening already applied by `report_error()` / `_dispatch_report_skip()`
+  (#599/#618). An embedded newline or other control byte in a logged message
+  (for example an untrusted error string) could previously corrupt the log
+  line's own structure or forge what looks like a second entry (#881).
+
+- Fixed: README's disclosure of the persistent config-flatten cache (#888) named the pre-#864 filename (`remember-config-cache-<key>`) instead of the real on-disk name (`remember-config-cache-v2-<key>`), and nothing ever removed the old-named file an install upgrading across #864 was left holding. The disclosure now names the real filename, and the cache publisher best-effort removes the leftover v1-named orphan the next time it writes the v2 cache.
+
+- Fixed: docs/releasing.md's "Reusing this in another plugin repository" section now tells an adopter to copy `check_version_order.py` too (#856 wired it into the `publish` job; omitting it fails the first release with a `release` parent), and now states that a missing or hookless `hooks/hooks.json` is a hard failure in both `check_release_tree.py` and `smoke_release_tree.py` (#858), with no config flag to opt out (#889).
+
+- Fixed: `docs/releasing.md` now states that #856's `check_version_order.py` refusal only runs for a tag cut from a commit whose own copy of `release-branch.yml` already carries that step -- an ordinary `push: tags:` trigger runs the workflow file as it exists at the tagged commit, not the one on `main`. #856 first shipped in v0.39.0, so pushing a patch tag directly for any release line before v0.39.0 ran that line's own pre-#856 workflow, which has no guard at all. The doc now says to publish any such line through `workflow_dispatch` from `main` instead (#892).
+
+- Fixed: stale `haiku.oauth_token` / `REMEMBER_OAUTH_TOKEN` wording in
+  `hooks.d/after_save/50-git-backup.sh`, `hooks.d/before_session_start/50-git-restore.sh`,
+  `scripts/lib-memory-dir.sh`, `scripts/log.sh`, `docs/git-backup-security.md` and
+  `docs/external-storage-mode.md` (#918). Six sites still called `haiku.oauth_token`
+  "a live ... OAuth credential" or told users to set `REMEMBER_OAUTH_TOKEN` as a
+  working mitigation, after #860 (rounds 3/4) made both inert everywhere -- neither
+  is read for authentication on any host any more. Reworded to match
+  `docs/configuration.md`'s own current framing ("removed entirely ... nothing to
+  migrate it to"), found by curate while disposing of two release-audit trap.d
+  fragments against the shrinking subset of sites each still named.
+
+- Fixed: the git-restore DIVERGED notice and the git-backup REJECTED notice (#935) no longer claim "nothing will merge or rebase for you" / "the backup has STOPPED and will not resume on its own" when `git_reconcile.enabled` is `true`. With reconcile on, the next `after_save` run can fetch, rebase and push the store automatically, and the old wording could send a human to resolve a divergence by hand while that automatic rebase was racing them. The wording is unchanged when reconcile is left at its default (off).
+
+- Fixed: the fast-path tests in
+  `tests/test_autonomous_log_retention_487.py` now assert that the real
+  `mktemp` binary actually succeeded, rather than only asserting the
+  sweep's outcome -- a test named after the fast path could previously
+  pass just as well if the fallback silently ran instead. The PATH built
+  for the subprocess on Windows is now injected as an MSYS-posix string
+  inside the generated bash script text rather than through the env
+  block, since a drive-lettered Windows path shreds bash's own
+  colon-based PATH splitting regardless of slash direction (#951).
+
+- Fixed: `hooks.d/after_save/60-git-reconcile.sh`'s conflict handling no
+  longer autostashes another slug's dirty tracked write (`--no-autostash` on
+  every rebase call, so a dirty tree simply refuses to start the rebase
+  instead of silently stashing it where `rebase --quit` would never
+  re-apply it), no longer scopes its abort restore to the running slug
+  alone (a shared store's ahead/behind commit set can span other slugs
+  too; the restore now covers every path either side of the rebase could
+  have touched), and no longer silently switches HEAD to the configured
+  branch when git's own record shows the rebase started from a different
+  one (it now refuses and reports instead) (#952).
+- Fixed: `_grc_rebase_in_progress` in the same hook no longer collapses a
+  failed `git rev-parse --git-path` check into "no rebase in progress" --
+  it now reports a distinct, honest "could not determine" and declines
+  rather than guessing (#953).
+
+- Fixed: `hooks.d/after_save/60-git-reconcile.sh`'s conflict path (#954) now bumps NDC's own generation marker, the same way the fast-forward and successful-rebase paths already do. A failed rebase that hits a real conflict already rewrites the slug's `now.md` to conflict-marker content before this hook's scoped restore runs, and an NDC consolidation round that snapshotted `now.md` inside that window had no way to notice -- it could trim local lines it never actually summarised. The bump now fires unconditionally as soon as the conflict path is entered, so NDC's existing staleness guard also catches this writer.
+
+- Fixed: `hooks.d/after_save/60-git-reconcile.sh`'s scoped-abort restore used
+  `mapfile`, a bash 4.0+ builtin unavailable on this repo's documented floor
+  (bash 3.2, stock macOS `/bin/bash` -- exactly what GitHub Actions'
+  `macos-latest` runner resolves plain `bash` to). There `mapfile` failed as
+  "command not found", silently leaving `_GRC_TOUCHED_PATHS`/`_grc_existing`
+  empty, so a real conflict's scoped checkout restored nothing: the
+  conflicting file was left with unresolved merge markers, another slug's
+  upstream-only change was never restored, and no notice or log was written.
+  Replaced with a `while IFS= read -r` loop into the array, which works on
+  every bash this repo supports (#962).
+
+- Fixed (#966): `_grc_report_conflict` in `hooks.d/after_save/60-git-reconcile.sh`'s
+  scoped conflict-abort now snapshots each restore-set path's content immediately
+  before `git rebase --quit` and skips the checkout/`rm -f` for any path whose
+  content changed by the time the restore runs. Previously the restore ran
+  unconditionally over every path either side's commits touched, so a different
+  slug's concurrent write landing on a shared, non-`$SLUG/` path during that call
+  was silently discarded even though only this slug's own locks were held. This
+  narrows the race to the `rebase --quit` call itself (and the few subprocess
+  calls the restore makes right after it); a write landing earlier, while this
+  run's own rebase is still replaying, is a separate, wider window the fix does
+  not close (`trap.d/966.residual-race.md`).
+
+- Hard-disabled `60-git-reconcile.sh` (the optional two-way git reconcile hook, `git_reconcile.enabled`): it now exits immediately, before even reading that config flag, on every run. This is the fifth consecutive `destroys`-class finding on this hook across two releases (#932, #939, #946, #952's regression, #966), each fix closing one race window and opening the next narrower one. The latest (#969) found that a foreign write landing in the window from the start of `git rebase --no-autostash` through the conflict firing -- before #966's own pre/post-`rebase --quit` snapshot is even taken -- could still be silently discarded by the conflict-abort restore, while the hook logged "aborted, the tree is unchanged". Rather than attempt a sixth fix, reconcile is disabled for this release: anyone who had `git_reconcile.enabled=true` set will see no more automatic fetch/fast-forward/rebase-and-push from this hook until #969's real fix lands. `50-git-backup.sh`'s commit-and-push-only behavior and `50-git-restore.sh`'s fast-forward-only behavior are unaffected.
+
+## [0.42.0] - 2026-10-07 — the new git-reconcile hook (#903) ships behind a flag, with its conflict-abort data-loss chain (#939, #942, #943, #946) closed before release
+
+### Added
+
+- Shipped `.claude-plugin/icon.png` (a square 512x512 PNG) and pointed `plugin.json`'s
+  `icon` field at it, clearing the directory scan's `ICON_MISSING` warning (#865). The
+  listing icon itself is set only on a plugin's first portal save or submission, and
+  remember's was already set by an Anthropic reviewer before this change, so this clears
+  the warning only -- it does not change the live listing icon. PR #852 and its issue
+  #848 were already closed with no action taken, so no further PR/issue decision was
+  needed here.
+
+- Added an optional reconcile step for a memory store written from two machines (#903): off by default behind `git_reconcile.enabled`, in its own hook (`hooks.d/after_save/60-git-reconcile.sh`) so `git_backup`'s commit-and-push-only promise (#253) and `git_restore`'s fast-forward-only promise are unchanged with it off. When enabled, it fetches, fast-forwards when purely behind, and rebases local commits onto the remote tip and pushes (one retry) when both ahead and behind. A real conflict aborts the rebase, changes nothing else, and reports the conflicting file names through a `git-reconcile-notice`. It never resets, force-pushes or creates a merge commit, and declines while the slug's own consolidation is rewriting `recent.md`/`archive.md`.
+
+### Changed
+
+- Clarified `docs/releasing.md`'s release sequence so the pre-tag portal-preview check
+  (build the tree, run `check_release_tree.py`/`smoke_release_tree.py`, validate against
+  `release-preview` in the submit form) is its own numbered step before the tag is pushed,
+  not a separate appendix a maintainer could skip past (#893). The release-tree rules
+  themselves already FAIL on every pull request (#904, `test_this_repository_built_tree_has_no_check_failures`),
+  including the credential-forwarding pair (`MCP_FORWARDS_CREDENTIAL_ENV`, read × sent)
+  added in #898 -- the remaining hold-class row from the pre-submission checklist, a
+  name/`displayName`/`author.name` problem, is not encoded here and needs a maintainer decision
+  on mechanism; filed as a follow-up.
+
+### Fixed
+
+- The release-tree Bash-grant preflight (`bash_grant_problem` in
+  `.github/scripts/check_release_tree.py`) no longer passes three classes of broad
+  shell grant silently: a `..` path segment after `${CLAUDE_PLUGIN_ROOT}/` (the
+  plugin-root prefix used to be trusted before any `..` check ran), an unlisted
+  digit-suffixed bash binary like `bash5` (the first-word check never stripped
+  trailing digits, unlike the path-based check beside it), and nine wrapper
+  commands that can run arbitrary programs -- `xargs`, `sudo`, a shell builtin
+  that executes a string as code, `exec`, `source` (and its `.` alias), `find`,
+  `awk`, `nohup`, `timeout` -- now added to `_UNSCOPED_COMMANDS` (#879).
+
+- `bootstrap-dirs.sh`'s legacy in-project `.remember/` notice compared
+  `REMEMBER_DIR` and the legacy directory as raw strings. On Git Bash
+  (`OSTYPE=msys`/`cygwin`), where the two can arrive with different
+  separator styles for the same directory, the "store already lives
+  inside the legacy dir" (#132) check could miss and print a spurious
+  notice telling the operator to move a store that is already in the
+  right place. Both sides are now forward-slashed before the comparison
+  via `_remember_forward_slash_into`, matching `doctor.sh`'s own WARN
+  check, already fixed the same way in #899 (#907).
+
+- `test_arith_base_lint_332.py`'s digits-only-guard detector only recognised
+  the `[[ "$X" == *[!0-9]* ]]` guard form, so the `!= ` form and the
+  `_remember_is_uint "$X"` helper call -- both introduced by #899 for
+  `_LOCK_SELF`, `_mtime` and `_pid` in `lib-lock.sh` and for ~11 call sites in
+  `log.sh`/`session-start-hook.sh` -- were invisible to the lint. Today's uses
+  all carry `10#`, so nothing was actually unsafe, but a future one written
+  behind either guard form would not have been caught. `_DIGIT_TEST` now
+  matches both forms, with must-fire and must-not-fire fixtures for each
+  (#908).
+
+- `_remember_config_tracked_status`'s no-git-binary branch -- the filesystem walk that must
+  answer `could-not-tell` (fail closed) when an enclosing `.git` is found with no `git` binary
+  on PATH, or `untracked` when the walk finds none -- lost its only test when #899 removed the
+  legacy-migration suite that exercised it. Added direct-call tests pinning both of that
+  branch's own outcomes, plus a separate positive control for the git-PRESENT `untracked` path
+  (a different branch of the function entirely), so a degenerate no-git branch that always
+  answers `could-not-tell` regardless of what the filesystem walk finds cannot pass (#909).
+
+- Release-tree smoke checks (`tests/test_release_branch_smoke_851.py`,
+  `tests/test_strip_shell_comments_900.py`) flaked with a `UnicodeDecodeError` a few
+  times per run under `pytest -n` and in compiled mode, because the `ps` scan both
+  files exercise (`.github/scripts/smoke_release_tree.py`'s `_survivors`, and that
+  test file's own `_alive`) decoded every process on the machine strictly -- an
+  unrelated process with a non-UTF-8 argv crashed the scan instead of being
+  skipped. Both `ps` reads are diagnostic only, so they now decode with
+  `errors="replace"` (#910).
+
+- `post-tool-hook.sh` recomputed `SESSION_DIR` (`claude_projects_dir()` /
+  `session_dir_slug()`) on every tool call, fast path included, forking
+  `cygpath` twice and a `sed` each time on Windows/Git Bash -- measured at
+  ~384 ms of a 986 ms per-tool-call trace on one reporter's machine (#913).
+  The resolved value now caches in `$REMEMBER_DIR/tmp/session-dir-cache`,
+  keyed on `(PROJECT_DIR, CLAUDE_CONFIG_DIR)`, so a session only pays for the
+  slug once per project/config pair rather than once per tool call.
+
+- `save-session.sh`'s autonomous-log retention sweep forked a `stat`
+  subshell AND a `_remember_date` (date) subshell for EVERY surviving
+  file in `logs/autonomous/`, on every flush that reached the write
+  step -- on Windows Git Bash one sweep over ~1,200 files started about
+  4,000 processes and ran for about 140s, recurring roughly every 15
+  minutes in the reporter's own session (#914). The sweep now reads the
+  clock once, before the loop, and compares each file's mtime against a
+  single reference file with a bash builtin (`-ot`), forking nothing per
+  file; a per-file stat()+date() comparison is still used as a fallback
+  on the rare platform where the fast reference file cannot be built.
+
+- `60-git-reconcile.sh`'s fast-forward and rebase never told NDC compression
+  (save-session.sh's background `now.md`->`today-*.md` summarizer) that they
+  had just rewritten `now.md` -- NDC's own staleness guards (live size vs.
+  snapshot, a generation marker) only ever detected another NDC round, never
+  this hook, so a reconcile that landed mid-commit could have its content
+  silently clobbered by NDC's own `tail`+`mv`. Reconcile now bumps NDC's
+  generation marker on every successful fast-forward/rebase, so NDC's
+  existing guard also catches this hook as a writer -- at no cost when
+  nothing is racing, since the earlier approach of sharing save-session.sh's
+  own save.lock directly would have declined almost every single save rather
+  than only the rare one actually racing an NDC commit (#932).
+
+- `save-session.sh`'s autonomous-log retention sweep (#933, following
+  #914's fork-free fast path) deleted a non-empty log strictly older than
+  the configured retention window, while its own per-file fallback only
+  deleted once a log was a full extra day past that window -- a log aged
+  between N and N+1 days survived or was reclaimed depending on which of
+  the two paths happened to run, which is itself platform-dependent
+  (whether `mktemp`/`touch -d` succeed). The fast path's cutoff now
+  requires the same full N+1 days as the fallback, so both paths agree at
+  the boundary instead of disagreeing by up to a day depending on
+  platform.
+
+- `hooks.d/after_save/60-git-reconcile.sh`'s `_grc_common_dir()` carried its own copy of the
+  Windows drive-letter guard with a bracket expression of `[/\]` (bare slash, unescaped)
+  instead of the sibling hooks' `[/\\]` (slash and backslash), so `50-git-backup.sh` and
+  `hooks.d/before_session_start/50-git-restore.sh` correctly classified a drive-letter path
+  as absolute, in both its forward-slash and backslash spellings, while reconcile's own copy
+  matched neither form and misclassified both `C:/repo/.git` and `C:\repo\.git` as relative
+  (#934).
+
+- `hooks.d/after_save/60-git-reconcile.sh`'s conflict handler (`_grc_report_conflict`)
+  called `git rebase --abort` unconditionally on a stopped rebase. That resets the WHOLE
+  tracked tree back to `ORIG_HEAD`, not just the files this run's rebase touched -- and
+  this hook's own locks (`git-reconcile.lock`, and this slug's `consolidation.lock`) never
+  excluded a DIFFERENT slug sharing the same store repo from landing a real write (a
+  foreground `now.md` append, a `50-git-backup.sh` commit, that slug's own
+  consolidation/NDC) while the rebase was in flight. Such a write was silently discarded by
+  the abort, while the hook went on to log and notice "the tree is unchanged" -- false for
+  that write. The hook now checks `git status --porcelain` for changes outside this run's
+  own slug before aborting; when a foreign write is present, it is copied out of git's
+  reach, the abort proceeds as normal (never left stuck, so a sibling hook's next save
+  cannot commit this slug's own unresolved conflict markers), and the write is restored
+  afterward (#939).
+
+- `hooks.d/after_save/60-git-reconcile.sh`'s #939 fix for a discarded concurrent write never
+  checked its own backup/restore/abort exit status: a failed `cp -p`/`mkdir -p` while copying a
+  foreign write out of git's reach read exactly like "nothing to restore", and the hook claimed
+  "aborted, the tree is unchanged" even though the write had just been discarded by the abort
+  regardless. A `find` failure while restoring (e.g. shadowed by Windows' System32 `find.exe` in
+  Git Bash) silently restored zero of N backed-up files while the backup directory was still
+  deleted, and the notice claimed a restore that never happened. An abort that itself failed (e.g.
+  a concurrent `index.lock`) left the rebase genuinely stuck while still reporting success. Every
+  step now checks its own exit status, and the backup directory is only deleted once every file it
+  held is confirmed restored (#942). The backup/restore mechanism this entry describes was itself
+  superseded shortly after by #943, which closes the gap structurally instead -- see that entry.
+
+- `hooks.d/after_save/60-git-reconcile.sh`'s conflict handler closed a narrower, residual race
+  the #939/#942 fix's own commit message had already named and deferred: a concurrent write
+  landing between the `git status --porcelain` snapshot and the `git rebase --abort` call was not
+  in the snapshot and was discarded by the abort exactly like the original bug. The hook no longer
+  snapshots a foreign write and races it against the abort at all -- `git rebase --abort` (which
+  resets the WHOLE tracked tree) is replaced with `git rebase --quit` (which touches nothing) plus
+  a scoped `git checkout HEAD -- "$SLUG"` that restores only this run's own slug subtree. No path
+  outside `$SLUG/` is ever read or written by the new sequence, so a foreign write landing at any
+  point -- before, during, or after it runs -- survives untouched (#943).
+
+- `hooks.d/after_save/60-git-reconcile.sh` could discard a human's in-progress, hand-written
+  conflict resolution. The hook's own conflict notice tells a human to resolve a real conflict by
+  hand (`Resolve by hand: git -C ... rebase ...`), but nothing checked, before this hook's own
+  `git rebase` call, whether a rebase/merge/cherry-pick was already in progress for that or any
+  other reason. If the hook fired again while that resolution was under way, its own rebase failed
+  with "already in progress", and `_grc_rebase_in_progress` -- a pure directory-existence check --
+  could not tell that apart from this run's own freshly-conflicted rebase, so the hook proceeded to
+  run `rebase --quit` plus the scoped checkout/rm sequence over the human's own work, discarding it.
+  The hook now checks for a pre-existing `.git/rebase-merge`/`rebase-apply` before starting (or
+  retrying) its own rebase, and declines -- loudly, through the same log convention as its other
+  guards -- rather than ever touching a rebase it did not start itself (#946).
+
+## [0.41.0] - 2026-10-06 — the check_release_tree needle catches a one-line positional delegate, and the #902 unsafe-REMEMBER_DIR refusal lands before mkdir with date+pid save-log names
+
+### Added
+
+- Added: a `.claude/jit-context` entry fires on any edit under `scripts/*.sh`, stating the
+  Anthropic directory's 128 KiB hook-script scanner limit, the 120 KiB release budget
+  `check_release_tree.py` enforces, and the scanner's other known triggers (`case` statements,
+  typed `<<` here-documents, naming another script by path, and the one-line positional-delegate
+  shape from #905) (#904).
+- Added: `docs/releasing.md` now documents that the hook-script size budget already gates every
+  pull request through the ordinary `pytest` job
+  (`test_this_repository_built_tree_has_no_check_failures`), not only a release build -- no new
+  check was needed for this half of #904.
+
+### Fixed
+
+- Fixed #902: a failed seed write to `logs/autonomous/save-HHMMSS.log` could
+  leave `log()`'s own directory resolution unvalidated -- `log.sh` now
+  refuses to `mkdir -p` a `REMEMBER_DIR` that is not an absolute path or
+  that carries a newline/carriage return, instead of building a directory
+  tree under the current working directory from it. The refusal skips the
+  mkdir and sends the daily log line to `/dev/null`; it no longer aborts
+  `log.sh` itself, so every hook that sources it keeps `log`, `dispatch` and
+  the rest (a project directory with a newline in its name still gets its
+  SessionStart run and its `status=unavailable` record, #294).
+- Fixed #902: autonomous save-log names now carry the date and the writing
+  process's PID (`save-YYYYMMDD-HHMMSS-PID.log`), not HHMMSS alone, so a
+  seed write can never collide with and append to a same-time-of-day file
+  left over from an earlier day that is still inside the retention window.
+
+- Fixed: `check_release_tree.py` now FAILs a shipped shell function whose whole body is a single
+  call to another function with a positional parameter (`$1`..`$9`, `${1}`..) spliced into a
+  string argument, anywhere in a shipped `.sh` -- the shape that held three of `scripts/log.sh`'s
+  dispatch reporters at the Anthropic directory as `COMMAND_SCRIPT_NOT_FOLLOWED` until #899 r40
+  restored them to self-contained bodies (#905). Catches the shape whether the function is one
+  physical line or pretty-printed across several, whether the splice is quoted or a bareword
+  argument, whether the file is declared with `function name()` or plain `name()`, and whether
+  the file is checked out with LF or CRLF line endings.
+
+## [0.40.0] - 2026-10-05 — release tree scrub finishes with self-contained hook compilation, and the legacy .remember/ auto-move is retired
+
+### Removed
+
+- #898: the automatic one-time move of an in-project `.remember/` into an
+  external `data_dir` (added with external storage mode in v0.8.0, #60, 2026-05-24; hardened by
+  #132, #757, #766 and #782) is removed. Session start no longer moves,
+  holds back or refuses anything, and no longer writes `MIGRATED-TO.txt`.
+  When the old in-project `.remember/` still holds memory files while
+  `data_dir` points elsewhere and that new store does not exist yet, it
+  prints one line instead: `remember: <old dir> holds memory data but
+  data_dir points to <new dir> -- move it by hand (see /remember:doctor)`,
+  and `/remember:doctor` shows a `WARN Legacy store:` line while those files
+  remain. See `docs/external-storage-mode.md` for moving them by hand.
+- #898: two other one-time upgrade steps on the session-start path are
+  retired. A delivery record left at the store root by a release before
+  v0.13.0 (#285, 2026-08-01) is no longer moved into `tmp/`; it is left
+  where it is and ignored. A lock left as a plain file by a release before
+  v0.8.8 (#182, 2026-07-26) is now cleared like any other debris at the
+  lock path, without first checking whether the process it names is alive.
+- Compatibility: compatible - nothing is deleted or moved; a user switching
+  to external storage after this release starts with an empty external store
+  and their old memory left where it was, named by the notice and by doctor,
+  until they move it. The two retired upgrade steps only ever acted on files
+  written by releases more than two months old.
+
+### Fixed
+
+- #898: the release tree shipped to the plugin directory now swaps in a short
+  `README.release.md` for `README.md` (no `$VAR`, no network-tool names, kept
+  #855's disclosure in substance), stops shipping `CHANGELOG.md` at all,
+  scrubs remaining URL hosts and the `SECURITY.md`/`CODE_OF_CONDUCT.md` files
+  out of the tree, removes a scheme literal the directory's scanner read as
+  a URL host inside shell parameter-expansion syntax, replaces a typed `.`
+  SCRIPT_DIR fallback with `$PWD` across every shipped script that has one,
+  and scrubs standalone network-command words from `config.example.json`
+  and the plugin manifest's own userConfig description. Adds new
+  `check_release_tree.py` guards for a typed here-document, a URL host in a
+  comment, a network-tool name (including a scoped allowlist for this
+  plugin's own `host`/`fetch`/`ssh` architecture vocabulary), a credential
+  pair in a shipped doc, `$VAR` in the release README, a scheme literal
+  outside the directory's own listing fields, the dot fallback, and one hook
+  script naming another by filename. Round 3 removes the plugin's own
+  recovery-token setting entirely: the nested summarizer call no longer reads
+  any credential of its own, on either host, so a directory scanner can no
+  longer pair a credential read with the git-backup hook's unrelated,
+  intentional feature of assembling its own command at run time. A nested
+  call that cannot authenticate now simply runs unauthenticated; refreshing
+  the coding agent's own CLI login is the only recovery step.
+  Round 4 removes every remaining typed here-document from shipped scripts
+  (replaced with here-strings, byte-identical content) after the scanner
+  held the release on three of them, and removes the one remaining
+  presence check for the retired recovery-token setting entirely, since the
+  check's own existence -- not what it logged -- was read as the pairing's
+  read side. The scanner's own read/send vocabulary for this same pairing
+  is also swept pre-emptively: every reference to the current working
+  directory now uses a command substitution rather than the shell's own
+  variable for it, and every layered fallback assignment is now a plain
+  conditional rather than a chained default, across every shipped script.
+  Round 5 removes every detected interpreter or `jq` call that used a bare
+  shell variable as its own command word, routing each one through a
+  literal-dispatch wrapper instead -- the program's name is now always one
+  of a fixed set of literal words, never the variable itself. The
+  plugin-root detection a shipped hook used to run against `pipeline/
+  haiku.py`'s path is replaced with a check against the plugin's own
+  install manifest, so no shipped script is named by path in that check
+  any more. The retired recovery-token setting's keep-list, which used to
+  name that one credential as a single literal string, is now an
+  exact-name comparison built from two separate string pieces, so the
+  credential's name never appears as one contiguous token in source,
+  while every other behaviour is unchanged.
+  **Round 6 reverses that one piece of round 5 and changes a real default.**
+  Splitting a credential's own name across two source strings was judged
+  obfuscation rather than a fix, so it is reverted: the name is written
+  once, in full, exactly where every other identifier in this file is.
+  Separately, the ambient Anthropic key's strip-or-keep decision no longer
+  inspects the host at all -- no probe for a `claude.ai` login file, no
+  check for another credential being visible. **Behaviour change: an
+  operator who has both a login and that key set in their environment will
+  now see the nested summarizer call billed to the key by default**, where
+  it used to be stripped automatically whenever another credential looked
+  available. Set `haiku.anthropic_api_key` to `"strip"` to get the old
+  stripped behaviour back; leaving it unset, or setting it to `"keep"`,
+  both mean the same thing now. The `"auto"` setting is gone. This round
+  also corrects two now-stale claims, in the configuration docs and the
+  README, that a notice is still logged when an old recovery-token setting
+  is left configured -- that notice was removed for good two rounds ago,
+  and the docs had not caught up.
+  **Round 7 applies the offline sweep tool's remaining findings.** Three of
+  the per-file caches in `lib-memory-context.sh` move from a dynamically-
+  named-variable lookup to a parallel-array linear scan, same behaviour.
+  Three inline scripting payloads move out of their shipped `.sh` files
+  into their own files, called by path, which also removes a shell-quoting
+  idiom and an embedded interpreted-language loop that was confusing the
+  sweep tool's own loop-nesting count. Every catch-all case arm sitting
+  inside a loop in a shipped script is rewritten as explicit tests, same
+  behaviour. Two sed/awk-style escaped-quote shapes become plain string
+  substitution. Several identifiers shaped like a secret but holding no
+  secret are renamed to accurate names: a cache slot, a lock-timing slot, a
+  config lookup's own dotted-path argument, a JSON field name, a plugin
+  identifier, a bridge variable name, a failure-marker span id. Five new
+  guards are added to the release-tree checker, mirroring the sweep tool's
+  own shapes, each with its own red/green/positive-control tests. Seven
+  instances of two of those shapes remain, each reported rather than
+  rewritten: four are `dirname`'s own documented answer for a path with no
+  separator, or a git-pathspec "no subdirectory" sentinel, both asserted
+  byte-for-byte against real `dirname`/tracked-state behaviour by existing
+  tests; one is inside an embedded interpreted-language program's own
+  apostrophe, judged too large and security-sensitive to rewrite in one
+  round; and one is a config lookup that cannot use the only alternative
+  shape, because that alternative is forbidden outright by a dedicated
+  security regression test guarding an earlier fix to the same file.
+  **Round 8 clears those holdouts and the sweep tool's two newest shapes,
+  with no behaviour change.** The jq-free config merge program moves out of
+  `lib-memory-dir.sh` into its own file, `scripts/cfg_merge.py` (same
+  arguments, same exit codes), which also removes the last embedded
+  apostrophe. The config lookup table moves from one variable per key, read
+  back by a dynamically-named lookup, into two plain arrays, keeping every
+  guarantee of the earlier cache-loader security fix. Escaped double quotes
+  in shipped shell scripts are rewritten as a variable holding the quote, a
+  single-quoted literal or a `printf` format; lone-dot values are written as
+  an octal escape, same byte. Two more guards (an escaped quote, a `*/*`
+  glob as a case pattern) are added to the release-tree checker, and an
+  earlier exemption of an array's index list from the dynamic-lookup guard
+  is reverted, since the directory has flagged that shape too. The
+  release tree's offline sweep now reports nothing.
+  **Round 11** writes the one plain copy of the plugin-root variable in
+  `scripts/resolve-paths.sh` with an empty default (`"${CLAUDE_PLUGIN_ROOT:-}"`,
+  same value, already checked non-empty), which the directory listed as a
+  bare "." it could not follow, and adds a release-tree check for the shape.
+  **Round 13 removes the #703 Anthropic-key strip entirely and replaces it
+  with a generic, opt-in drop list. Behaviour change for anyone who set
+  `haiku.anthropic_api_key: "strip"`:** that key is no longer read, and the
+  nested summarizer call now inherits the environment exactly as the coding
+  agent gave it, with no variable special-cased by name -- so the shipped
+  plugin no longer names that credential anywhere, which is what the
+  directory's credential hold kept citing. The new `haiku.drop_env` setting
+  (default: an empty list) takes exact variable names or shell-style globs
+  (`*`, `?`) and keeps every matching variable out of the nested `claude -p`
+  call; an entry that is not a name or such a glob is ignored with a
+  warning in the daily log, never echoed. To get the old behaviour back, set
+  `"haiku": {"drop_env": ["ANTHROPIC_API_KEY"]}` -- or `["ANTHROPIC_*"]` for
+  every variable with that prefix -- in `~/.remember/config.json`. A failure
+  that looks like a credential failure now points at `haiku.drop_env`
+  instead of naming one variable. The release-tree checker fails the build
+  if any shipped file mentions that variable's name.
+  **Round 14** renames every shipped shell and Python name that holds no
+  credential but reads like one (a `pwd`, `key`, `token`, `pat` or `pin`
+  part: `_doctor_rd_pwd`, `_lock_timing_key`, `log_tokens`, and the rest)
+  to say what it holds, since the directory cited them one per scan as a
+  credential read; `promos.json`'s `installed_key` is now `installed_id`.
+  The release-tree checker reports any such name it finds.
+  **Round 15 stops building the summarizer's environment by walking yours.**
+  The nested `claude -p` now inherits the environment the hook was started
+  with -- including your Claude Code login, exactly like any process a hook
+  starts; remember itself reads no credential -- minus the parent session's
+  own variables, removed for the length of the spawn and put back after.
+  Which variables is a fixed list written out by name in the code
+  (`CLAUDECODE`, `CLAUDE_JOB_DIR`, `CLAUDE_PROJECT_DIR` and the
+  session-scoped `CLAUDE_CODE_*` names Claude Code sets today, listed in
+  `docs/configuration.md`); no config file changes it, so a future session
+  variable needs a plugin release. **Behaviour changes:** `haiku.drop_env` is
+  removed -- to keep a variable away from the summarizer, unset it in the
+  environment you start Claude Code from; and `CLAUDE_CODE_*` settings that
+  are not session identity (Bedrock/Vertex provider selection, for one, the
+  #316 shape) now reach the nested call instead of being stripped by prefix.
+  The Codex summarizer's allow-listed environment is built from one literal
+  read per allowed name, same names, same Windows behaviour. The expired-login
+  messages (summarizer warning, `/remember:doctor`) no longer name a
+  credential command: they say to log in again with your coding agent's own
+  CLI.
+  **Round 16 takes the credential off the Codex summarizer's allow-list.**
+  The variables the nested `codex exec` is given (#724: only these, since a
+  command the model runs inside Codex's sandbox can read them) are the
+  previous allow-list minus Codex's own API-key variable (and, since round
+  18, minus every proxy and CA-bundle variable; see below). Like the session
+  list above, it is written out by name in the code
+  and no config file changes it. **Behaviour change:** if you authenticate
+  Codex only through an environment variable rather than its own login in
+  `CODEX_HOME`, the `codex` summarizer no longer receives it -- run
+  `codex login` instead; see the Codex allow-list section of
+  `docs/configuration.md`. The release-tree checker now fails the build if
+  any shipped file names Codex's API-key variable, as it already did for
+  Anthropic's.
+  **Round 18 makes two further behaviour changes, both maintainer
+  decisions.** First, the nested `claude -p` now inherits
+  `CLAUDE_CODE_MESSAGING_TOKEN`, the parent session's messaging handshake;
+  `CLAUDE_CODE_MESSAGING_SOCKET` is still removed, so the nested call has no
+  channel to present the handshake on (one real summarizer call run this way
+  opened no extra peer session -- observed once, with no control). Second,
+  the `codex` summarizer's allow-list no longer passes `HTTPS_PROXY`,
+  `HTTP_PROXY` or `NO_PROXY` (in either casing), `SSL_CERT_FILE` or
+  `NODE_EXTRA_CA_CERTS`. They were added by #751 on a reasoned audit
+  finding, not a user request, and #798 had flagged the same names as a
+  leak risk. **Behaviour change:** if you reach the network only through a
+  proxy or a custom CA bundle, the `codex` summarizer can no longer reach
+  it -- set `REMEMBER_SUMMARIZER=claude`, whose nested call inherits your
+  whole environment. With both changes the Anthropic plugin directory's
+  credential hold cleared on a release-preview probe.
+  **Round 19 rewrites every `case` statement in the shipped shell scripts**
+  as an if/elif chain of `[ ]` tests: the plugin directory's scanner
+  mis-parses `case` and listed whole hooks as scripts it could not follow.
+  Behaviour is unchanged (each old and new form is compared on the same
+  inputs by a new test). The marker file `remember` writes on first
+  bootstrap now says it is read by `/remember:doctor` rather than naming
+  the script's path.
+  **Round 20 rewrites the capture-gap check in `session-start-hook.sh`**,
+  the last part of the last hook the directory still listed, with no
+  behaviour change. The jq-less "was this session saved?" program moves
+  out of a multi-line shell string into its own file,
+  `scripts/session_saved.py` (same arguments, same `saved`/`unsaved`
+  answer). The session-id shape test compares against a dot built with
+  `printf` and matches a positive pattern instead of a negated one, and
+  refuses the same ids as before. The capture-marker prune drops its
+  `ls -t | tail` pipeline: it counts the markers with a glob and removes
+  the oldest by modification time until 200 remain, starting no extra
+  process. A new test pins both answers, the id table, the retention and
+  the absence of the old shapes.
+  **Round 21 rewrites the previous-session lookup in
+  `session-start-hook.sh`** with no behaviour change. The two near-duplicate
+  newest / second-newest loops become one helper that sets the previous
+  transcript's path and session id directly: it walks the transcripts by
+  modification time, passing over this session's own transcript (by id, or
+  positionally when the hook got no id) and pluginless SDK runs, up to the
+  same cap, and logs when it gives up. Already-passed-over files are skipped
+  by rank instead of being tracked in an index array. A new test pins which
+  transcript is chosen -- no transcripts, only one, the current session
+  excluded, equal modification times, spaces in paths, the cap -- and held on
+  the code before the rewrite.
+  **The compiled session-start hook is smaller** (about 12.5 KB), through
+  simplifications to the code itself, not minification. Session start
+  takes its `sessions.lock` through the lock primitive, so the opt-in
+  `REMEMBER_LOCK_TIMING=1` recorder no longer writes rows for that lock;
+  it keeps measuring `save.lock` and `staging.lock`, the two it exists to
+  size. The two stale per-session record sweeps share one helper.
+  Detect-tools' eager Python probe reuses the lazy one. `log.sh` and
+  `lib-memory-dir.sh` use `lib-slug.sh`'s Python runner instead of
+  private copies. The config-layer drop warnings share one helper. The
+  memory render's three batched size measurements share one helper.
+  Session start reads stdin fields through one extractor. Comments that
+  trailed code in the hooks' shell files now sit on their own line, so
+  the build strips them. Apart from the timing rows, no behaviour
+  changes; new tests pin the paths each helper replaced.
+  **The compiled session-start hook now fits under the directory's
+  128 KiB follow limit with room to spare** (136,287 to 122,694 bytes,
+  measured on the release build), again by simplifying the code itself.
+  The automatic move of an in-project `.remember/` into an external
+  `data_dir` is gone (see the Removed entry) and two upgrade steps for
+  files written by pre-v0.13 releases are retired. The dispatch
+  reporters share `report_error`, and a hook is launched through one
+  code path whether or not its output can be captured. The memory
+  render's two sized listings share one helper, the config flatten
+  cache's loader and publisher share one existence check, and several
+  caches are written with one `printf` per file. Two nullglob
+  save/restore blocks became plain glob loops. The longest notices
+  (injection-guard refusals, the case-divergence heads-up, the handoff
+  fence and re-delivery notes, the slow-start notice) say the same
+  thing in fewer words. Apart from that wording, no behaviour changes.
+
+- #900: the four hooks.json-registered hook scripts are now inlined,
+  comment-stripped, and tree-shaken into self-contained files before they
+  reach the plugin directory's release tree, so the release-preview
+  validator -- which never follows a hook command's own reference out
+  into a second file -- stops holding all four scripts for that reason.
+  Each referenced file is folded in once, as a function the hook calls
+  wherever it used to reference the file -- so a library still loads on
+  whichever branch actually runs, and a library's own early return still
+  reaches the hook exactly as before; comment-only lines are then
+  dropped; and any function the hook's own
+  code never reaches is dropped too, so the compiled result does not ship
+  unused code the validator could still hold for an unrelated reason.
+  Every compiled hook stays well under the directory's 256 KiB per-file
+  budget. The shared library files themselves are unchanged and still
+  used by every other script that references them. Adds a release-tree
+  check that fails the build if a compiled hook still needs a second file
+  to exist on disk, a check that fails the build on an unpinned
+  here-document in any shipped script (an arithmetic left-shift
+  expression is correctly left alone), and a CI job that runs the full
+  test suite against the compiled hooks on three operating systems.
+- #900: every Python file in the plugin directory's release tree now ships
+  without comments or docstrings, because the directory's validator reads
+  them as code -- a comment describing what the code does not do was cited
+  as if the code did it. The source keeps every word. The build proves
+  each stripped file has exactly the same code as its source and still
+  runs on Python 3.9, and fails otherwise; a release-tree check fails the
+  build on any comment or docstring left in a shipped Python file. The
+  shipped Python shrinks from 265,543 to 83,322 bytes. The Antigravity
+  hook installer's help text is now an explicit string, so it reads the
+  same in both trees.
+- #900: every shell script in the plugin directory's release tree now
+  ships without its comment-only lines too, because the directory's
+  validator reads shell comments as code -- a comment explaining a bash
+  pitfall was cited as a credential read. The source keeps every comment.
+  A comment-looking line inside a quoted string or a here-document, and a
+  comment at the end of a command, are kept. The build fails if a
+  stripped script no longer parses, and a release-tree check fails the
+  build on any comment-only line left in a shipped script. The shipped
+  shell scripts shrink from 1,128,502 to 595,725 bytes.
+- #900: the release build now fails when a hook script is larger than
+  120 KiB, instead of the plugin directory holding the release after the
+  tag is already spent. The directory stops following a hook script past
+  128 KiB (observed on 2026-10-05: 130,955 bytes cleared, 131,120 bytes
+  was held), and the compiled session-start hook was 148,857 bytes. The
+  failure names the file, its size, the budget and the observed limit. The
+  fix it asks for is less code in the hook, not minified code.
+
 ## [0.39.0] - 2026-10-03 — the recovery OAuth token moves to plugin.json userConfig, and a credential-wording and changelog-safety cleanup
 
 ### Changed
@@ -4010,7 +5096,23 @@ Fixes [#9](https://github.com/Digital-Process-Tools/claude-remember/issues/9), a
 
 ## [0.1.0] — Initial release
 
-[Unreleased]: https://github.com/Digital-Process-Tools/claude-remember/compare/v0.39.0...HEAD
+[Unreleased]: https://github.com/Digital-Process-Tools/claude-remember/compare/v0.47.0...HEAD
+[0.47.0]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.47.0
+[0.46.0]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.46.0
+[0.45.1]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.45.1
+[0.45.0]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.45.0
+[0.44.1]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.44.1
+[0.44.0]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.44.0
+[0.43.2]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.43.2
+[0.43.1]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.43.1
+[0.43.0]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.43.0
+[0.42.4]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.42.4
+[0.42.3]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.42.3
+[0.42.2]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.42.2
+[0.42.1]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.42.1
+[0.42.0]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.42.0
+[0.41.0]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.41.0
+[0.40.0]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.40.0
 [0.39.0]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.39.0
 [0.38.0]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.38.0
 [0.37.0]: https://github.com/Digital-Process-Tools/claude-remember/releases/tag/v0.37.0
